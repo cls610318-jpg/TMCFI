@@ -12,7 +12,8 @@ if st.button('下載歷史資料'):
     try:
         with st.spinner('下載中'):
             d,w=fetch(stock.split()[0],token);st.session_state['data']=(stock,d,w)
-    except Exception as e:st.error('下載失敗：'+str(e))
+        except Exception:
+        st.error('下載失敗：請檢查資料來源、API權限或網路連線。')
 b=st.number_input('反轉前交易日',5,60,20);a=st.number_input('反轉後交易日',5,60,20);f=st.slider('最低跌幅 %',1,50,10);r=st.slider('期末最低漲幅 %',1,50,8)
 try:
     if u is not None:d=pd.read_csv(u);st.info('來源：使用者 CSV，請確認股票及還原價格、交易日完整性')
