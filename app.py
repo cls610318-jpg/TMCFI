@@ -11,8 +11,9 @@ u=st.file_uploader('或上傳所選股票 CSV（date, adj_close 必填）',type=
 if st.button('下載歷史資料'):
     try:
         with st.spinner('下載中'):
-            d,w=fetch(stock.split()[0],token);st.session_state['data']=(stock,d,w)
-        except Exception:
+            d,w=fetch(stock.split()[0],token)
+            st.session_state['data']=(stock,d,w)
+    except Exception:
         st.error('下載失敗：請檢查資料來源、API權限或網路連線。')
 b=st.number_input('反轉前交易日',5,60,20);a=st.number_input('反轉後交易日',5,60,20);f=st.slider('最低跌幅 %',1,50,10);r=st.slider('期末最低漲幅 %',1,50,8)
 try:
