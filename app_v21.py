@@ -1,5 +1,5 @@
 
-# TMCFI 2.1.4 - Research Dashboard
+# TMCFI 2.1.5 - Research Dashboard
 
 import inspect
 from datetime import datetime
@@ -11,6 +11,7 @@ import streamlit as st
 
 from universe import STOCK_GROUPS
 import collector_v21 as collector
+
 from factors_v21 import calculate_all
 
 from cri_v21 import (
@@ -31,8 +32,12 @@ from optimizer_v21 import (
 
 from validation_v21 import run_validation
 
+from diagnostics_v215 import (
+    diagnose,
+    research_summary,
+)
 
-VERSION = "2.1.4"
+VERSION = "2.1.5"
 
 TODAY = datetime.now(
     ZoneInfo("Asia/Taipei")
@@ -71,7 +76,7 @@ st.caption(
 )
 
 st.info(
-    "本平台提供歷史資料研究，"
+    "本平台提供歷史資料研究。"
     "CRI尚未證實具備穩定預測能力。"
 )
 
@@ -79,14 +84,19 @@ stocks = {}
 sectors = {}
 
 for sector, members in STOCK_GROUPS.items():
+
     for code, name in members.items():
+
         stocks[str(code)] = name
         sectors[str(code)] = sector
 
 
 def show_table(data):
+
     if data is None or data.empty:
+
         st.info("目前沒有可顯示資料")
+
         return
 
     st.dataframe(
@@ -96,8 +106,23 @@ def show_table(data):
 
 
 def download(data, filename):
-    if data is None or data.empty:
+
+    if data is None:
         return
+
+    data = data.copy()
+
+    if data.empty:
+
+        st.caption(
+            filename + "：目前結果為空表"
+        )
+
+        if len(data.columns) == 0:
+
+            data = pd.DataFrame(
+                columns=["result_status"]
+            )
 
     st.download_button(
         label="下載 " + filename,
@@ -111,6 +136,7 @@ def download(data, filename):
 
 
 def clear_results():
+
     for key in [
         "raw",
         "normalized",
@@ -128,10 +154,12 @@ def clear_results():
         "optimization_signature",
         "validation_signature",
     ]:
+
         st.session_state.pop(key, None)
 
 
 def prepare_history(data):
+
     data = data.copy()
 
     required = {
@@ -142,9 +170,14 @@ def prepare_history(data):
     }
 
     if not required.issubset(data.columns):
+
         raise ValueError(
             "歷史資料缺少必要欄位"
         )
+
+    data = data.dropna(
+        subset=["stock_id"]
+    )
 
     data["stock_id"] = (
         data["stock_id"].astype(str)
@@ -159,22 +192,29 @@ def prepare_history(data):
         subset=["date"]
     )
 
-    for col in [
-        "adj_close"
-    ] + FACTOR_COLUMNS:
+    for col in ["adj_close"] + FACTOR_COLUMNS:
 
         if col not in data.columns:
+
             data[col] = np.nan
 
         data[col] = pd.to_numeric(
             data[col],
             errors="coerce",
-        )
-
-        data[col] = data[col].replace(
+        ).replace(
             [np.inf, -np.inf],
             np.nan,
         )
+
+    for col in [
+        "volume",
+        "margin_balance",
+        "short_balance",
+    ]:
+
+        data.loc[
+            data[col] < 0, col
+        ] = np.nan
 
     data = data[
         data["adj_close"] > 0
@@ -183,6 +223,7 @@ def prepare_history(data):
     if data.duplicated(
         ["stock_id", "date"]
     ).any():
+
         raise ValueError(
             "歷史資料存在重複股票日期"
         )
@@ -207,8 +248,16 @@ def prepare_history(data):
 
 
 def date_filter(data, start, end):
+
     if data is None or data.empty:
-        return pd.DataFrame()
+
+        return pd.DataFrame(
+            columns=(
+                data.columns
+                if data is not None
+                else []
+            )
+        )
 
     dates = pd.to_datetime(
         data["date"],
@@ -223,62 +272,22 @@ def date_filter(data, start, end):
 
 def collect_single(code, token, start, end):
 
-    fn = None
-
-    for name in ["fetch_stock", "fetch"]:
-
-        candidate = getattr(
-            collector, name, None
-        )
-
-        if callable(candidate):
-            fn = candidate
-            break
-
-    if fn is None:
-        raise ValueError(
-            "找不到資料下載函式"
-        )
-
-    signature = inspect.signature(fn)
-
-    kwargs = {}
-
-    if "token" in signature.parameters:
-        kwargs["token"] = token
-
-    if "start" in signature.parameters:
-        kwargs["start"] = str(start)
-
-    elif "start_date" in signature.parameters:
-        kwargs["start_date"] = str(start)
-
-    if "end" in signature.parameters:
-        kwargs["end"] = str(end)
-
-    elif "end_date" in signature.parameters:
-        kwargs["end_date"] = str(end)
-
-    result = fn(code, **kwargs)
-
-    warnings = []
-
-    if isinstance(result, tuple):
-        data = result[0]
-
-        if len(result) > 1:
-            warnings = result[1]
-
-    else:
-        data = result
+    data, warnings = collector.fetch_stock(
+        code,
+        token=token,
+        start=str(start),
+        end=str(end),
+    )
 
     if not isinstance(data, pd.DataFrame):
+
         raise ValueError(
             "下載結果不是DataFrame"
         )
 
     if data.empty:
-        raise ValueError("沒有歷史資料")
+
+        return data, warnings
 
     data = data.copy()
 
@@ -290,21 +299,14 @@ def collect_single(code, token, start, end):
         data, start, end
     )
 
-    if data.empty:
-        raise ValueError(
-            "指定期間沒有有效股價資料"
-        )
-
     return data, warnings
 
 
-def make_diagnostics(history, daily):
+def make_cri_diagnostics(history, daily):
 
     rows = []
 
-    for code, h in history.groupby(
-        "stock_id"
-    ):
+    for code, h in history.groupby("stock_id"):
 
         h = h.sort_values("date")
 
@@ -345,9 +347,9 @@ def make_diagnostics(history, daily):
                 h["date"].min()
             )[:10],
             "latest_price_date": latest_price,
+            "latest_valid_cri_date": latest_cri,
             "price_rows": len(h),
             "valid_cri_rows": len(valid),
-            "latest_valid_cri_date": latest_cri,
             "delay_trading_rows": delay,
         }
 
@@ -391,33 +393,66 @@ def make_diagnostics(history, daily):
 
         if len(valid) < 20:
 
-            row["status"] = (
-                "有效CRI不足20筆"
-            )
+            row["status"] = "INSUFFICIENT_CRI"
 
-        elif not row[
-            "cri_20ma_latest_valid"
-        ]:
+        elif not row["cri_20ma_latest_valid"]:
 
-            row["status"] = (
-                "需檢查CRI連續性或均線計算"
-            )
+            row["status"] = "MA_NOT_READY"
 
         elif delay and delay > 0:
 
-            row["status"] = (
-                "最新CRI落後股價"
-            )
+            row["status"] = "STALE_CRI"
 
         else:
 
-            row["status"] = (
-                "基本檢查正常"
-            )
+            row["status"] = "BASIC_CHECK_OK"
 
         rows.append(row)
 
     return pd.DataFrame(rows)
+
+
+def annual_gate(
+    annual,
+    years,
+    min_rows=60,
+    min_price=95,
+    min_cri=70,
+):
+
+    if annual is None or annual.empty:
+
+        return False, pd.DataFrame()
+
+    subset = annual[
+        annual["year"].isin(years)
+    ].copy()
+
+    if subset.empty:
+
+        return False, subset
+
+    subset["gate_pass"] = (
+        (subset["reference_days"] >= min_rows)
+        & (subset["price_coverage"] >= min_price)
+        & (subset["cri_coverage"] >= min_cri)
+    )
+
+    counts = subset.groupby(
+        "stock_id"
+    )["year"].nunique()
+
+    complete_years = (
+        not counts.empty
+        and counts.eq(len(years)).all()
+    )
+
+    passed = bool(
+        complete_years
+        and subset["gate_pass"].all()
+    )
+
+    return passed, subset
 
 
 with st.sidebar:
@@ -430,24 +465,26 @@ with st.sidebar:
     )
 
     if not token:
+
         try:
+
             token = st.secrets.get(
                 "FINMIND_TOKEN", ""
             )
+
         except Exception:
+
             token = ""
 
-    st.subheader("歷史資料研究期間")
-
     period = st.selectbox(
-        "快速選擇期間",
+        "歷史研究期間",
         [
-            "自訂研究期間",
+            "完整歷史2020年至今",
             "最近3個月",
             "最近6個月",
             "最近1年",
             "最近3年",
-            "完整歷史2020年至今",
+            "自訂研究期間",
         ],
     )
 
@@ -493,9 +530,7 @@ with st.sidebar:
 
         end_date = TODAY
 
-    valid_period = (
-        start_date <= end_date
-    )
+    valid_period = start_date <= end_date
 
     if not valid_period:
 
@@ -505,9 +540,7 @@ with st.sidebar:
 
     warmup_start = (
         pd.Timestamp(start_date)
-        - pd.Timedelta(
-            days=WARMUP_DAYS
-        )
+        - pd.Timedelta(days=WARMUP_DAYS)
     ).date()
 
     st.write(
@@ -518,8 +551,7 @@ with st.sidebar:
     )
 
     st.caption(
-        "前置計算資料開始日："
-        + str(warmup_start)
+        "前置資料：" + str(warmup_start)
     )
 
     st.divider()
@@ -541,9 +573,18 @@ with st.sidebar:
             if code in stocks
         ]
 
+        st.warning(
+            "三檔模式僅供功能測試，"
+            "不代表完整市場研究。"
+        )
+
     elif mode == "全部股票":
 
         selected = list(stocks)
+
+        st.caption(
+            "完整歷史下載可能消耗大量API額度"
+        )
 
     else:
 
@@ -565,7 +606,7 @@ with st.sidebar:
 
     st.divider()
 
-    st.subheader("CRI 權重")
+    st.subheader("CRI權重")
 
     weights = {}
 
@@ -577,9 +618,7 @@ with st.sidebar:
             key="weight_" + key,
         )
 
-    total_weight = sum(
-        weights.values()
-    )
+    total_weight = sum(weights.values())
 
     st.write(
         "權重合計：",
@@ -693,6 +732,7 @@ optimization_signature = (
 
 tabs = st.tabs([
     "資料管理",
+    "資料診斷中心",
     "CRI趨勢",
     "股票排名",
     "歷史回測",
@@ -718,14 +758,7 @@ with tabs[0]:
     )
 
     st.write(
-        "正式研究期間：",
-        str(start_date),
-        "～",
-        str(end_date),
-    )
-
-    st.write(
-        "含前置資料下載期間：",
+        "下載期間：",
         str(warmup_start),
         "～",
         str(end_date),
@@ -748,25 +781,14 @@ with tabs[0]:
         frames = []
         reports = []
 
-        clear_results()
-
-        st.session_state.pop(
-            "history", None
-        )
-
-        st.session_state.pop(
-            "history_signature", None
-        )
-
         bar = st.progress(0)
         status = st.empty()
 
         for i, code in enumerate(selected):
 
             status.text(
-                "正在下載 "
-                + code + " "
-                + stocks[code]
+                f"正在下載 {i + 1}/{len(selected)} "
+                + code + " " + stocks[code]
             )
 
             try:
@@ -778,23 +800,71 @@ with tabs[0]:
                     end_date,
                 )
 
-                frames.append(d)
+                if d.empty:
 
-                reports.append({
-                    "stock_id": code,
-                    "name": stocks[code],
-                    "rows": len(d),
-                    "first_date": d["date"].min(),
-                    "last_date": d["date"].max(),
-                    "status": "OK",
-                    "warnings": str(warnings),
-                })
+                    reports.append({
+                        "stock_id": code,
+                        "name": stocks[code],
+                        "rows": 0,
+                        "status": "FAILED",
+                        "warnings": str(warnings),
+                    })
+
+                else:
+
+                    frames.append(d)
+
+                    complete = d[
+                        FACTOR_COLUMNS
+                    ].notna().all(axis=1)
+
+                    rate = round(
+                        complete.mean() * 100,
+                        2,
+                    )
+
+                    has_chips = d[
+                        FACTOR_COLUMNS[1:]
+                    ].notna().any().any()
+
+                    if not has_chips:
+
+                        result_status = "PRICE_ONLY"
+
+                    elif (
+                        rate >= 90
+                        and not any(
+                            "FAILED" in str(w)
+                            or "QUOTA_LIMIT" in str(w)
+                            for w in warnings
+                        )
+                    ):
+
+                        result_status = (
+                            "FACTOR_COVERAGE_OK"
+                        )
+
+                    else:
+
+                        result_status = "PARTIAL"
+
+                    reports.append({
+                        "stock_id": code,
+                        "name": stocks[code],
+                        "rows": len(d),
+                        "first_date": d["date"].min(),
+                        "last_date": d["date"].max(),
+                        "six_factor_coverage": rate,
+                        "status": result_status,
+                        "warnings": str(warnings),
+                    })
 
             except Exception as error:
 
                 reports.append({
                     "stock_id": code,
                     "name": stocks[code],
+                    "rows": 0,
                     "status": "FAILED",
                     "warnings":
                         type(error).__name__,
@@ -810,6 +880,8 @@ with tabs[0]:
 
         if frames:
 
+            clear_results()
+
             st.session_state["history"] = (
                 pd.concat(
                     frames,
@@ -824,44 +896,45 @@ with tabs[0]:
             if len(frames) < len(selected):
 
                 status.warning(
-                    "部分股票下載失敗，"
-                    "排名僅包含成功股票"
+                    "部分股票下載失敗。"
+                    "請檢查資料診斷中心。"
                 )
 
             else:
 
                 status.success(
-                    "下載程序完成"
+                    "下載程序完成，"
+                    "仍需確認資料完整性。"
                 )
 
         else:
 
             status.error(
-                "全部股票下載失敗"
+                "全部股票下載失敗。"
+                "原有歷史資料未被刪除。"
             )
 
     if uploaded is not None:
 
         if st.button(
             "讀取上傳CSV",
-            disabled=not valid_period,
+            disabled=(
+                not valid_period
+                or not bool(selected)
+            ),
         ):
 
             try:
 
                 h = pd.read_csv(
                     uploaded,
-                    dtype={
-                        "stock_id": str
-                    },
+                    dtype={"stock_id": str},
                 )
 
                 h = prepare_history(h)
 
                 h = h[
-                    h["stock_id"].isin(
-                        selected
-                    )
+                    h["stock_id"].isin(selected)
                 ]
 
                 h = date_filter(
@@ -882,27 +955,20 @@ with tabs[0]:
                     "collection_report", None
                 )
 
-                st.session_state[
-                    "history"
-                ] = h
+                st.session_state["history"] = h
 
                 st.session_state[
                     "history_signature"
                 ] = research_signature
 
                 st.success(
-                    "CSV讀取完成"
+                    "CSV讀取完成，"
+                    "請檢查資料完整性。"
                 )
 
             except Exception as error:
 
                 st.error(str(error))
-
-    show_table(
-        st.session_state.get(
-            "collection_report"
-        )
-    )
 
     history = st.session_state.get(
         "history"
@@ -911,17 +977,25 @@ with tabs[0]:
     history_match = (
         st.session_state.get(
             "history_signature"
-        )
-        == research_signature
+        ) == research_signature
+        and valid_period
     )
+
+    if history_match:
+
+        show_table(
+            st.session_state.get(
+                "collection_report"
+            )
+        )
 
     if history is not None:
 
         if not history_match:
 
             st.warning(
-                "股票或研究期間已變更，"
-                "請重新下載或讀取CSV"
+                "研究範圍已變更，"
+                "請重新下載或讀取CSV。"
             )
 
         h_research = date_filter(
@@ -930,42 +1004,43 @@ with tabs[0]:
             end_date,
         )
 
-        c1, c2, c3 = st.columns(3)
+        if history_match:
 
-        c1.metric(
-            "含前置資料筆數",
-            len(history),
-        )
+            c1, c2, c3 = st.columns(3)
 
-        c2.metric(
-            "正式研究資料筆數",
-            len(h_research),
-        )
+            c1.metric(
+                "含前置資料筆數",
+                len(history),
+            )
 
-        c3.metric(
-            "取得股票數",
-            h_research[
-                "stock_id"
-            ].nunique(),
-        )
+            c2.metric(
+                "正式研究資料筆數",
+                len(h_research),
+            )
 
-        st.write(
-            "實際資料範圍：",
-            str(history["date"].min()),
-            "～",
-            str(history["date"].max()),
-        )
+            c3.metric(
+                "取得股票數",
+                h_research[
+                    "stock_id"
+                ].nunique(),
+            )
 
-        show_table(
-            h_research.tail(20)
-        )
+            st.write(
+                "實際資料範圍：",
+                str(history["date"].min()),
+                "～",
+                str(history["date"].max()),
+            )
+
+            show_table(
+                h_research.tail(20)
+            )
 
         if st.button(
             "計算多因子及CRI",
             disabled=(
                 total_weight != 100
                 or not history_match
-                or not valid_period
                 or h_research.empty
             ),
         ):
@@ -1009,9 +1084,11 @@ with tabs[0]:
                         daily
                     )
 
-                    diagnostics = make_diagnostics(
-                        h_research,
-                        daily,
+                    diagnostics = (
+                        make_cri_diagnostics(
+                            h_research,
+                            daily,
+                        )
                     )
 
                     st.session_state.update({
@@ -1030,8 +1107,7 @@ with tabs[0]:
 
                 if (
                     daily.empty
-                    or daily["cri"].notna().sum()
-                    == 0
+                    or daily["cri"].notna().sum() == 0
                 ):
 
                     st.warning(
@@ -1048,86 +1124,220 @@ with tabs[0]:
 
                 st.error(str(error))
 
-    st.subheader("因子資料品質")
-
-    show_table(
-        st.session_state.get("quality")
-    )
-
-    st.subheader("歷史資料及CRI診斷")
-
-    diagnostics = st.session_state.get(
-        "diagnostics"
-    )
-
-    show_table(diagnostics)
-
-    if (
-        diagnostics is not None
-        and not diagnostics.empty
-    ):
-
-        for _, row in diagnostics.iterrows():
-
-            if not row[
-                "cri_20ma_latest_valid"
-            ]:
-
-                st.warning(
-                    str(row["stock_id"])
-                    + " "
-                    + str(row["name"])
-                    + "：20日CRI均線尚無有效最新值"
-                )
-
-    download(
-        diagnostics,
-        "diagnostics_v214.csv",
-    )
-
 
 daily = st.session_state.get(
-    "daily",
-    pd.DataFrame(),
+    "daily", pd.DataFrame()
 )
 
 weekly = st.session_state.get(
-    "weekly",
-    pd.DataFrame(),
+    "weekly", pd.DataFrame()
 )
 
 settings_match = (
     current_settings
-    == st.session_state.get(
-        "cri_settings"
-    )
+    == st.session_state.get("cri_settings")
     and research_signature
-    == st.session_state.get(
-        "research_signature"
-    )
-    and valid_period
+    == st.session_state.get("research_signature")
+    and history_match
 )
 
-if not daily.empty and not settings_match:
-
-    st.warning(
-        "研究設定已變更，"
-        "目前顯示的是舊研究結果。"
-        "請回資料管理重新計算。"
-    )
+if not settings_match:
 
     daily = pd.DataFrame()
     weekly = pd.DataFrame()
 
 ready = (
-    not daily.empty
-    and settings_match
+    settings_match
+    and not daily.empty
     and "cri" in daily.columns
     and daily["cri"].notna().any()
 )
 
+stock_quality = pd.DataFrame()
+annual_quality = pd.DataFrame()
+summary_quality = pd.DataFrame()
+
+diagnosis_error = None
+
+if history is not None and history_match:
+
+    try:
+
+        stock_quality, annual_quality = diagnose(
+            history,
+            daily=(
+                daily
+                if settings_match
+                else None
+            ),
+            selected=selected,
+            start=start_date,
+            end=end_date,
+        )
+
+        summary_quality = research_summary(
+            stock_quality
+        )
+
+        for frame in [
+            stock_quality,
+            annual_quality,
+        ]:
+
+            if not frame.empty:
+
+                frame["name"] = (
+                    frame["stock_id"].map(stocks)
+                )
+
+                frame["sector"] = (
+                    frame["stock_id"].map(sectors)
+                )
+
+    except Exception as error:
+
+        diagnosis_error = str(error)
+
 
 with tabs[1]:
+
+    st.header("資料診斷中心")
+
+    st.caption(
+        "TMCFI V2.1.5 Data Quality"
+    )
+
+    st.warning(
+        "目前使用已取得股票交易日期聯集"
+        "作為參考日曆，"
+        "並非官方完整交易日曆。"
+    )
+
+    if diagnosis_error:
+
+        st.error(diagnosis_error)
+
+    if not summary_quality.empty:
+
+        s = summary_quality.iloc[0]
+
+        c1, c2, c3 = st.columns(3)
+
+        c1.metric(
+            "預定研究股票",
+            int(s["requested_stocks"]),
+        )
+
+        c2.metric(
+            "實際取得股票",
+            int(s["obtained_stocks"]),
+        )
+
+        c3.metric(
+            "缺失股票",
+            int(s["missing_stocks"]),
+        )
+
+        c4, c5, c6 = st.columns(3)
+
+        c4.metric(
+            "股價覆蓋率",
+            f"{s['price_coverage']:.2f}%"
+            if pd.notna(s["price_coverage"])
+            else "N/A",
+        )
+
+        c5.metric(
+            "六因子完整率",
+            f"{s['six_factor_coverage']:.2f}%"
+            if pd.notna(s["six_factor_coverage"])
+            else "N/A",
+        )
+
+        c6.metric(
+            "有效CRI筆數",
+            int(s["valid_cri_rows"])
+            if pd.notna(s["valid_cri_rows"])
+            else "尚未計算",
+        )
+
+        if s["missing_stocks"] > 0:
+
+            st.warning(
+                "部分研究股票未取得有效股價。"
+            )
+
+        if len(selected) <= 3:
+
+            st.warning(
+                "研究股票數量偏少，"
+                "僅適合初步功能驗證。"
+            )
+
+        st.subheader("整體研究品質")
+
+        show_table(summary_quality)
+
+        st.subheader("個股資料品質")
+
+        show_table(stock_quality)
+
+        st.subheader("年度資料完整性")
+
+        show_table(annual_quality)
+
+        if not annual_quality.empty:
+
+            metric = st.selectbox(
+                "年度矩陣顯示指標",
+                [
+                    "price_coverage",
+                    "six_factor_coverage",
+                    "cri_coverage",
+                    "foreign_net_coverage",
+                    "trust_net_coverage",
+                    "dealer_net_coverage",
+                    "margin_balance_coverage",
+                    "short_balance_coverage",
+                    "volume_coverage",
+                ],
+            )
+
+            matrix = annual_quality.pivot(
+                index="stock_id",
+                columns="year",
+                values=metric,
+            )
+
+            st.dataframe(
+                matrix,
+                use_container_width=True,
+            )
+
+        if settings_match:
+
+            st.subheader("CRI連續性診斷")
+
+            show_table(
+                st.session_state.get(
+                    "diagnostics"
+                )
+            )
+
+            st.subheader("因子資料品質")
+
+            show_table(
+                st.session_state.get("quality")
+            )
+
+    else:
+
+        st.info(
+            "請先下載或上傳歷史資料"
+        )
+
+
+with tabs[2]:
 
     st.header("CRI資金動能趨勢")
 
@@ -1190,8 +1400,7 @@ with tabs[1]:
             if delay > 0:
 
                 st.warning(
-                    f"CRI落後股價資料"
-                    f"{delay}筆交易日"
+                    f"CRI落後股價{delay}筆"
                 )
 
         c3.metric(
@@ -1244,9 +1453,7 @@ with tabs[1]:
 
             if not w.empty and cols:
 
-                st.subheader(
-                    "每週資金動能"
-                )
+                st.subheader("每週資金動能")
 
                 st.line_chart(
                     w.set_index("date")[cols]
@@ -1259,17 +1466,16 @@ with tabs[1]:
     else:
 
         st.info(
-            "請先下載並計算有效CRI"
+            "請先依目前設定計算有效CRI"
         )
 
 
-with tabs[2]:
+with tabs[3]:
 
     st.header("跨股票CRI排名")
 
     ranking = st.session_state.get(
-        "ranking",
-        pd.DataFrame(),
+        "ranking", pd.DataFrame()
     )
 
     if ready and not ranking.empty:
@@ -1304,9 +1510,20 @@ with tabs[2]:
         st.info("請先計算CRI")
 
 
-with tabs[3]:
+with tabs[4]:
 
     st.header("跨股票歷史事件回測")
+
+    st.caption(
+        "研究結果須搭配資料品質判讀，"
+        "不能直接視為投資績效。"
+    )
+
+    if len(selected) <= 3:
+
+        st.warning(
+            "目前屬小樣本功能測試。"
+        )
 
     if st.button(
         "執行歷史回測",
@@ -1359,16 +1576,31 @@ with tabs[3]:
             st.session_state["backtest"]
         )
 
+        st.metric(
+            "回測事件明細筆數",
+            len(events),
+        )
+
+        if events.empty:
+
+            st.warning(
+                "沒有符合條件的事件"
+            )
+
         st.subheader("整體回測")
+
         show_table(summary)
 
         st.subheader("個別股票")
+
         show_table(by_stock)
 
         st.subheader("產業比較")
+
         show_table(by_sector)
 
         st.subheader("事件明細")
+
         show_table(events)
 
     elif "backtest" in st.session_state:
@@ -1387,57 +1619,56 @@ grid = {
     "lag": list(range(21)),
 }
 
-
 training_ready = False
+
+training_gate = pd.DataFrame()
 
 if ready:
 
-    dates = pd.to_datetime(
-        daily["date"],
-        errors="coerce",
-    )
-
-    training = daily.loc[
-        (dates >= "2020-01-01")
-        & (dates <= "2023-12-31")
-    ].dropna(subset=["cri"])
-
-    years = set(
-        pd.to_datetime(
-            training["date"]
-        ).dt.year
+    training_ready, training_gate = annual_gate(
+        annual_quality,
+        [2020, 2021, 2022, 2023],
     )
 
     training_ready = (
-        start_date
-        <= pd.Timestamp(
+        training_ready
+        and start_date <= pd.Timestamp(
             "2020-01-01"
         ).date()
-        and end_date
-        >= pd.Timestamp(
+        and end_date >= pd.Timestamp(
             "2023-12-31"
         ).date()
-        and {2020, 2021, 2022, 2023}
-        .issubset(years)
     )
 
 
-with tabs[4]:
+with tabs[5]:
 
     st.header("參數最佳化")
 
     st.caption(
-        "固定事件定義，"
-        "搜尋231組CRI門檻與Lag參數。"
-        "使用2020至2023年訓練資料。"
+        "固定事件定義，搜尋231組"
+        "CRI門檻與Lag參數。"
+        "訓練期間2020至2023年。"
     )
 
     if not training_ready:
 
         st.warning(
-            "缺少2020至2023年訓練期間資料。"
-            "請選擇完整歷史後重新計算。"
+            "訓練資料尚未通過"
+            "年度覆蓋率檢查。"
         )
+
+    with st.expander(
+        "訓練資料品質檢查"
+    ):
+
+        st.caption(
+            "每檔股票每年參考日數至少60，"
+            "股價覆蓋率至少95%，"
+            "有效CRI覆蓋率至少70%。"
+        )
+
+        show_table(training_gate)
 
     if st.button(
         "執行參數最佳化",
@@ -1460,8 +1691,14 @@ with tabs[4]:
 
         try:
 
-            results = optimize(
+            training_daily = date_filter(
                 daily,
+                "2020-01-01",
+                "2023-12-31",
+            )
+
+            results = optimize(
+                training_daily,
                 grid=grid,
                 cooldown=int(cooldown),
                 cost=float(cost),
@@ -1494,9 +1731,19 @@ with tabs[4]:
 
             bar.progress(1.0)
 
-            st.success(
-                "參數搜尋完成"
-            )
+            if candidates.empty:
+
+                st.warning(
+                    "搜尋完成，"
+                    "但沒有合格候選參數。"
+                )
+
+            else:
+
+                st.success(
+                    "參數搜尋完成，"
+                    "候選參數仍須樣本外驗證。"
+                )
 
         except Exception as error:
 
@@ -1514,62 +1761,74 @@ with tabs[4]:
             st.session_state["optimization"]
         )
 
+        c1, c2 = st.columns(2)
+
+        c1.metric(
+            "參數結果筆數",
+            len(results),
+        )
+
+        c2.metric(
+            "合格候選參數",
+            len(candidates),
+        )
+
         st.subheader("候選研究參數")
+
         show_table(candidates)
 
         if candidates.empty:
 
             st.warning(
                 "沒有符合樣本及績效條件"
-                "的候選參數"
+                "的候選參數。"
             )
 
         st.subheader("參數評分矩陣")
 
-        if not heatmap.empty:
-
-            st.dataframe(
-                heatmap,
-                use_container_width=True,
-            )
+        show_table(heatmap)
 
         st.subheader("全部參數結果")
+
         show_table(results)
 
 
 validation_ready = False
 
+validation_gate = pd.DataFrame()
+
 if training_ready:
 
-    valid_dates = pd.to_datetime(
-        daily.loc[
-            daily["cri"].notna(),
-            "date",
-        ]
-    )
-
-    validation_ready = (
-        {2024, 2025, 2026}.issubset(
-            set(valid_dates.dt.year)
+    validation_ready, validation_gate = (
+        annual_gate(
+            annual_quality,
+            [2024, 2025, 2026],
         )
     )
 
 
-with tabs[5]:
+with tabs[6]:
 
     st.header("樣本外驗證")
 
     st.caption(
         "2024、2025及2026年度"
         "逐期向前驗證。"
+        "2026年度可能尚未完整。"
     )
 
     if not validation_ready:
 
         st.warning(
-            "請先下載2020年至2026年"
-            "研究資料並計算CRI"
+            "樣本外資料尚未通過"
+            "年度覆蓋率檢查。"
         )
+
+    with st.expander(
+        "樣本外資料品質檢查"
+    ):
+
+        show_table(validation_gate)
 
     if st.button(
         "執行樣本外驗證",
@@ -1614,9 +1873,25 @@ with tabs[5]:
 
             bar.progress(1.0)
 
-            st.success(
-                "驗證程序完成"
+            reports, events, candidates, summary = (
+                result
             )
+
+            if candidates.empty or events.empty:
+
+                st.warning(
+                    "驗證程序完成，"
+                    "但沒有候選參數或有效事件，"
+                    "不能判定模型通過驗證。"
+                )
+
+            else:
+
+                st.info(
+                    "驗證程序完成。"
+                    "請依各輪績效及樣本數"
+                    "判斷模型可靠性。"
+                )
 
         except Exception as error:
 
@@ -1635,31 +1910,37 @@ with tabs[5]:
         )
 
         st.subheader("整體驗證摘要")
+
         show_table(summary)
 
         st.subheader("各年度驗證結果")
+
         show_table(reports)
 
         st.subheader("各輪選定參數")
+
         show_table(candidates)
 
         st.subheader("樣本外事件")
+
         show_table(events)
 
 
-with tabs[6]:
+with tabs[7]:
 
     st.header("研究資料下載")
 
+    st.caption(
+        "已執行但沒有結果的空表"
+        "也可以下載。"
+    )
+
     if history_match:
 
-        st.caption(
-            "history及因子原始檔包含前置資料；"
-            "daily及weekly為正式研究期間。"
-        )
+        st.subheader("歷史資料及診斷")
 
         download(
-            st.session_state.get("history"),
+            history,
             "history_v21.csv",
         )
 
@@ -1670,7 +1951,24 @@ with tabs[6]:
             "collection_report_v21.csv",
         )
 
+        download(
+            stock_quality,
+            "stock_quality_v215.csv",
+        )
+
+        download(
+            annual_quality,
+            "annual_quality_v215.csv",
+        )
+
+        download(
+            summary_quality,
+            "research_summary_v215.csv",
+        )
+
     if settings_match:
+
+        st.subheader("因子及CRI資料")
 
         files = {
             "raw": "factors_v21.csv",
@@ -1679,6 +1977,8 @@ with tabs[6]:
             "quality": "quality_v21.csv",
             "daily": "cri_daily_v21.csv",
             "weekly": "cri_weekly_v21.csv",
+            "diagnostics":
+                "diagnostics_v215.csv",
         }
 
         for key, filename in files.items():
@@ -1708,15 +2008,26 @@ with tabs[6]:
                         str(end_date),
                     "warmup_start":
                         str(warmup_start),
+                    "version": VERSION,
                 }
-                for key, value in
-                cfg["weights"].items()
+                for key, value
+                in cfg["weights"].items()
             ])
 
             download(
                 config,
                 "cri_settings_v21.csv",
             )
+
+        download(
+            training_gate,
+            "training_gate_v215.csv",
+        )
+
+        download(
+            validation_gate,
+            "validation_gate_v215.csv",
+        )
 
         groups = {
             "backtest": [
@@ -1738,9 +2049,12 @@ with tabs[6]:
             ],
         }
 
+        st.subheader("回測及驗證資料")
+
         for key, filenames in groups.items():
 
             if key not in st.session_state:
+
                 continue
 
             expected = (
@@ -1752,6 +2066,7 @@ with tabs[6]:
             if st.session_state.get(
                 key + "_signature"
             ) != expected:
+
                 continue
 
             for data, filename in zip(
@@ -1759,7 +2074,10 @@ with tabs[6]:
                 filenames,
             ):
 
-                if filename == "heatmap_v21.csv":
+                if (
+                    filename == "heatmap_v21.csv"
+                    and data is not None
+                ):
 
                     data = data.reset_index()
 
@@ -1783,4 +2101,4 @@ st.caption(
     "Capital Flow Index | Research Edition"
 )
 
-# END OF TMCFI DASHBOARD V2.1.4
+# END OF TMCFI DASHBOARD V2.1.5
