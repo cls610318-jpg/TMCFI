@@ -1043,4 +1043,4 @@ with tabs[6]:
         ],
     }
 
-    for key, filenames in groups.
+        for key, filenames in groups.items():
