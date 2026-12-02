@@ -381,9 +381,23 @@ with tabs[1]:
         latest_groups.to_frame("score")
     )
 
-    st.bar_chart(
-        latest_groups.dropna()
-    )
+
+    group_chart = pd.DataFrame({
+        "factor": latest_groups.index.astype(str),
+        "score": pd.to_numeric(
+            latest_groups, errors="coerce"
+        ).to_numpy()
+    }).dropna(subset=["score"])
+
+    if not group_chart.empty:
+        st.bar_chart(
+            group_chart,
+            x="factor",
+            y="score"
+        )
+    else:
+        st.info("目前沒有有效的因子評分")
+
 
     st.subheader("各類因子歷史趨勢")
 
