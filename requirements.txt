@@ -1,4 +1,7 @@
+
 streamlit>=1.35,<2
 pandas>=2,<3
+numpy>=1.26,<3
 requests>=2.31,<3
-yfinance
+yfinance>=0.2.54,<2
+matplotlib>=3.8,<4
