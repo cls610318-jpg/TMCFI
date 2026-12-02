@@ -14,7 +14,7 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 
-from universe import STOCK_GROUPS
+from universe import STOCK_GROUPS, OTC_STOCKS
 
 
 VERSION = "2.1.5"
