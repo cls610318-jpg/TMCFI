@@ -1,10 +1,10 @@
 
-# TMCFI 2.1 - CRI Engine
+# TMCFI 2.1.3 - CRI Engine
 
 import pandas as pd
 import numpy as np
 
-VERSION = "2.1"
+VERSION = "2.1.3"
 
 DEFAULT_WEIGHTS = {
     "foreign": 30,
@@ -24,67 +24,71 @@ DEFAULT_DIRECTIONS = {
     "short": -1,
 }
 
+WINDOWS = (5, 10, 20)
+
 FACTOR_GROUPS = {
-    "foreign": [
-        "foreign_net_5",
-        "foreign_net_10",
-        "foreign_net_20",
-        "foreign_net_change_5",
-        "foreign_net_change_10",
-        "foreign_net_change_20",
-    ],
-    "trust": [
-        "trust_net_5",
-        "trust_net_10",
-        "trust_net_20",
-        "trust_net_change_5",
-        "trust_net_change_10",
-        "trust_net_change_20",
-    ],
-    "dealer": [
-        "dealer_net_5",
-        "dealer_net_10",
-        "dealer_net_20",
-        "dealer_net_change_5",
-        "dealer_net_change_10",
-        "dealer_net_change_20",
-    ],
+    **{
+        g: [
+            f"{g}_{kind}_{w}"
+            for kind in ("net", "net_change")
+            for w in WINDOWS
+        ]
+        for g in ("foreign", "trust", "dealer")
+    },
     "volume": [
-        "volume_ratio_5",
-        "volume_ratio_10",
-        "volume_ratio_20",
+        f"volume_ratio_{w}"
+        for w in WINDOWS
     ],
-    "margin": [
-        "margin_balance_5",
-        "margin_balance_10",
-        "margin_balance_20",
-    ],
-    "short": [
-        "short_balance_5",
-        "short_balance_10",
-        "short_balance_20",
-    ],
+    **{
+        g: [
+            f"{g}_balance_{w}"
+            for w in WINDOWS
+        ]
+        for g in ("margin", "short")
+    },
 }
 
 
 def validate_weights(weights):
-
-    if set(weights) != set(FACTOR_GROUPS):
+    if set(weights) != set(DEFAULT_WEIGHTS):
         raise ValueError("Invalid weight groups")
 
-    values = np.array(
+    v = np.array(
         list(weights.values()),
-        dtype=float,
+        dtype=float
     )
 
-    if not np.isfinite(values).all():
-        raise ValueError("Invalid weights")
+    if (
+        not np.isfinite(v).all()
+        or (v < 0).any()
+        or not np.isclose(v.sum(), 100)
+    ):
+        raise ValueError(
+            "Weights must be nonnegative and sum to 100"
+        )
 
-    if (values < 0).any():
-        raise ValueError("Negative weights")
 
-    if not np.isclose(values.sum(), 100):
-        raise ValueError("Weights must sum to 100")
+def _prepare(data):
+    d = data.copy()
+
+    d["date"] = pd.to_datetime(
+        d["date"], errors="raise"
+    )
+
+    if (
+        d["date"].isna().any()
+        or d["stock_id"].isna().any()
+    ):
+        raise ValueError("Invalid date or stock ID")
+
+    d["stock_id"] = d["stock_id"].astype(str)
+
+    if d.duplicated(["stock_id", "date"]).any():
+        raise ValueError("Duplicate stock dates")
+
+    return d.sort_values(
+        ["stock_id", "date"]
+    ).reset_index(drop=True)
 
 
 def calculate_cri(
@@ -93,7 +97,6 @@ def calculate_cri(
     directions=None,
     min_coverage=0.70,
 ):
-
     weights = (
         DEFAULT_WEIGHTS.copy()
         if weights is None
@@ -108,66 +111,41 @@ def calculate_cri(
 
     validate_weights(weights)
 
-    if set(directions) != set(FACTOR_GROUPS):
+    if (
+        set(directions) != set(DEFAULT_DIRECTIONS)
+        or any(
+            v not in (-1, 1)
+            for v in directions.values()
+        )
+    ):
         raise ValueError("Invalid directions")
 
-    if any(
-        v not in (-1, 1)
-        for v in directions.values()
-    ):
-        raise ValueError("Directions must be 1 or -1")
-
     if not 0 < min_coverage <= 1:
-        raise ValueError("Invalid coverage")
+        raise ValueError("Invalid minimum coverage")
 
     if normalized.empty:
         return pd.DataFrame()
 
-    d = normalized.copy()
+    d = _prepare(normalized)
 
-    d["date"] = pd.to_datetime(
-        d["date"],
-        errors="raise",
-    )
-
-    d = d.sort_values(
-        ["stock_id", "date"]
-    ).reset_index(drop=True)
-
-    if d["date"].isna().any():
-        raise ValueError("Invalid dates")
-
-    if d.duplicated(
-        ["stock_id", "date"]
-    ).any():
-        raise ValueError("Duplicate stock dates")
-
-    meta = [
-        c for c in [
-            "date",
-            "stock_id",
-            "name",
-            "sector",
-            "market",
-            "adj_close",
-            "volume",
+    r = d[
+        [
+            c for c in (
+                "date",
+                "stock_id",
+                "name",
+                "sector",
+                "market",
+                "adj_close",
+                "volume",
+            )
+            if c in d
         ]
-        if c in d.columns
-    ]
+    ].copy()
 
-    result = d[meta].copy()
-
-    weighted_sum = pd.Series(
-        0.0, index=d.index
-    )
-
-    available_weight = pd.Series(
-        0.0, index=d.index
-    )
-
-    valid_groups = pd.Series(
-        0, index=d.index
-    )
+    numerator = pd.Series(0.0, index=d.index)
+    available = numerator.copy()
+    valid_groups = pd.Series(0, index=d.index)
 
     for group, columns in FACTOR_GROUPS.items():
 
@@ -175,116 +153,72 @@ def calculate_cri(
             columns=columns
         ).apply(
             pd.to_numeric,
-            errors="coerce",
+            errors="coerce"
         )
 
         x = x.replace(
             [np.inf, -np.inf],
-            np.nan,
+            np.nan
         ).clip(-3, 3)
 
-        coverage = (
-            x.notna().sum(axis=1)
-            / len(columns)
+        coverage = x.notna().mean(axis=1)
+
+        z = x.mean(axis=1).where(
+            coverage >= 0.5
         )
 
-        group_z = x.mean(axis=1)
-
-        group_z = group_z.where(
-            coverage >= 0.50
-        )
-
-        group_z = (
-            group_z * directions[group]
-        )
-
-        group_score = (
-            50 + group_z * (50 / 3)
+        score = (
+            50 + z * directions[group] * 50 / 3
         ).clip(0, 100)
 
-        result[group + "_score"] = (
-            group_score
-        )
+        r[group + "_score"] = score
+        r[group + "_coverage"] = coverage
 
-        result[group + "_coverage"] = (
-            coverage
-        )
+        effective = (
+            coverage * float(weights[group])
+        ).where(score.notna(), 0)
 
-        weight = float(weights[group])
+        numerator += score.fillna(0) * effective
+        available += effective
+        valid_groups += (effective > 0).astype(int)
 
-        effective_weight = (
-            coverage * weight
-        ).where(
-            group_score.notna(),
-            0.0,
-        )
+    r["valid_groups"] = valid_groups
+    r["cri_coverage"] = available / 100
 
-        weighted_sum += (
-            group_score.fillna(0)
-            * effective_weight
-        )
-
-        available_weight += (
-            effective_weight
-        )
-
-        if weight > 0:
-            valid_groups += (
-                group_score.notna().astype(int)
-            )
-
-    result["cri_coverage"] = (
-        available_weight / 100
-    )
-
-    result["valid_groups"] = valid_groups
-
-    score = weighted_sum / (
-        available_weight.replace(0, np.nan)
-    )
-
-    result["cri"] = score.where(
-        result["cri_coverage"] >= min_coverage
+    r["cri"] = (
+        numerator / available.replace(0, np.nan)
+    ).where(
+        r["cri_coverage"] >= min_coverage
     ).round(2)
 
-    result["cri_5ma"] = (
-        result.groupby("stock_id")["cri"]
-        .transform(
+    g = r.groupby("stock_id", sort=False)
+
+    # CRI moving averages
+
+    for w in (5, 20):
+        r[f"cri_{w}ma"] = g["cri"].transform(
             lambda s: s.rolling(
-                5, min_periods=5
+                w, min_periods=w
             ).mean()
         )
-    )
 
-    result["cri_20ma"] = (
-        result.groupby("stock_id")["cri"]
-        .transform(
-            lambda s: s.rolling(
-                20, min_periods=20
-            ).mean()
-        )
-    )
+    # CRI momentum changes
 
-    result["cri_change_5"] = (
-        result.groupby("stock_id")["cri"]
+    for w in (3, 5, 10, 20):
+        r[f"cri_change_{w}"] = g["cri"].diff(w)
+
+    # CRI acceleration
+
+    r["cri_acceleration_5"] = (
+        r.groupby("stock_id")["cri_change_5"]
         .diff(5)
     )
 
-    result["cri_change_20"] = (
-        result.groupby("stock_id")["cri"]
-        .diff(20)
-    )
+    # CRI status
 
-    result["cri_status"] = pd.cut(
-        result["cri"],
-        bins=[
-            -np.inf,
-            30,
-            45,
-            55,
-            70,
-            np.inf,
-        ],
+    r["cri_status"] = pd.cut(
+        r["cri"],
+        [-np.inf, 30, 45, 55, 70, np.inf],
         labels=[
             "Very Weak",
             "Weak",
@@ -293,14 +227,98 @@ def calculate_cri(
             "Very Strong",
         ],
         right=False,
-    ).astype("object")
+    ).astype(object).fillna(
+        "Insufficient Data"
+    )
 
-    result.loc[
-        result["cri"].isna(),
-        "cri_status"
-    ] = "Insufficient Data"
+    # Price and CRI divergence
 
-    return result
+    for w in (5, 10, 20):
+
+        if "adj_close" in r:
+
+            price = pd.to_numeric(
+                r["adj_close"],
+                errors="coerce"
+            ).replace(
+                [np.inf, -np.inf],
+                np.nan
+            )
+
+            price = price.where(price > 0)
+
+            ret = (
+                price
+                / price.groupby(r["stock_id"]).shift(w)
+                - 1
+            )
+
+        else:
+            ret = pd.Series(np.nan, index=r.index)
+
+        r[f"price_return_{w}"] = ret
+
+        change = r[f"cri_change_{w}"]
+
+        valid = ret.notna() & change.notna()
+
+        r[f"bullish_divergence_{w}"] = (
+            (ret < 0) & (change > 0)
+        ).where(valid).astype("boolean")
+
+        r[f"bearish_divergence_{w}"] = (
+            (ret > 0) & (change < 0)
+        ).where(valid).astype("boolean")
+
+    # CRI moving average crossover
+
+    spread = r["cri_5ma"] - r["cri_20ma"]
+
+    prev = spread.groupby(
+        r["stock_id"]
+    ).shift(1)
+
+    r["cri_cross_up"] = (
+        (spread > 0) & (prev <= 0)
+    ).where(
+        spread.notna() & prev.notna()
+    ).astype("boolean")
+
+    # Daily and weekly confirmation
+    # Only use previous calendar weeks.
+
+    w = calculate_weekly(r)
+
+    lookup = w.set_index(
+        ["stock_id", "week_end"]
+    )["cri_weekly_change"]
+
+    previous_week = (
+        r["date"]
+        .dt.to_period("W-FRI")
+        .dt.end_time
+        .dt.normalize()
+        - pd.Timedelta(days=7)
+    )
+
+    keys = pd.MultiIndex.from_arrays(
+        [r["stock_id"], previous_week]
+    )
+
+    r["previous_week_cri_change"] = (
+        lookup.reindex(keys).to_numpy()
+    )
+
+    a = r["cri_change_5"]
+    b = r["previous_week_cri_change"]
+
+    r["daily_weekly_bullish"] = (
+        (a > 0) & (b > 0)
+    ).where(
+        a.notna() & b.notna()
+    ).astype("boolean")
+
+    return r
 
 
 def calculate_weekly(daily):
@@ -308,15 +326,7 @@ def calculate_weekly(daily):
     if daily.empty:
         return pd.DataFrame()
 
-    d = daily.copy()
-
-    d["date"] = pd.to_datetime(
-        d["date"]
-    )
-
-    d = d.sort_values(
-        ["stock_id", "date"]
-    )
+    d = _prepare(daily)
 
     d["week_end"] = (
         d["date"]
@@ -325,37 +335,38 @@ def calculate_weekly(daily):
         .dt.normalize()
     )
 
-    weekly = (
-        d.groupby(
-            ["stock_id", "week_end"],
-            sort=True,
+    w = d.groupby(
+        ["stock_id", "week_end"],
+        sort=False
+    ).tail(1).copy().reset_index(drop=True)
+
+    w["cri_weekly"] = w["cri"]
+
+    g = w.groupby("stock_id")
+
+    w["cri_weekly_change"] = (
+        g["cri_weekly"].diff()
+    )
+
+    w["cri_weekly_change"] = (
+        w["cri_weekly_change"].where(
+            g["week_end"].diff().dt.days == 7
         )
-        .tail(1)
-        .copy()
     )
 
-    weekly["cri_weekly"] = (
-        weekly["cri"]
-    )
-
-    weekly["cri_weekly_change"] = (
-        weekly.groupby(
-            "stock_id"
-        )["cri_weekly"].diff()
-    )
-
-    weekly["cri_weekly_4ma"] = (
-        weekly.groupby(
-            "stock_id"
-        )["cri_weekly"]
-        .transform(
+    w["cri_weekly_4ma"] = (
+        g["cri_weekly"].transform(
             lambda s: s.rolling(
                 4, min_periods=4
             ).mean()
         )
     )
 
-    return weekly.reset_index(drop=True)
+    w["week_may_be_partial"] = (
+        w["week_end"] > d["date"].max().normalize()
+    )
+
+    return w
 
 
 def latest_ranking(daily):
@@ -363,29 +374,77 @@ def latest_ranking(daily):
     if daily.empty:
         return pd.DataFrame()
 
-    d = daily.sort_values("date")
+    d = _prepare(daily)
 
-    latest = (
-        d.groupby("stock_id")
-        .tail(1)
-        .copy()
+    latest = d.groupby(
+        "stock_id", sort=False
+    ).tail(1).copy()
+
+    valid = d[d["cri"].notna()].copy()
+
+    n = d["stock_id"].nunique()
+
+    counts = valid.groupby(
+        "date"
+    )["stock_id"].nunique()
+
+    common = counts[counts == n]
+
+    asof = (
+        common.index.max()
+        if not common.empty
+        else pd.NaT
     )
 
-    latest["stale_data"] = (
-        latest["date"] < d["date"].max()
-    )
+    if pd.notna(asof):
 
-    latest["rank"] = (
-        latest["cri"]
-        .where(~latest["stale_data"])
-        .rank(
-            ascending=False,
+        r = valid[
+            valid["date"] == asof
+        ].copy()
+
+        r["rank"] = r["cri"].rank(
             method="min",
+            ascending=False
+        ).astype("Int64")
+
+    else:
+
+        r = latest.copy()
+
+        r["rank"] = pd.Series(
+            pd.NA,
+            index=r.index,
+            dtype="Int64"
         )
+
+    r["ranking_date"] = asof
+
+    r["latest_price_date"] = r["stock_id"].map(
+        latest.set_index("stock_id")["date"]
     )
 
-    return latest.sort_values(
-        ["rank", "stock_id"],
-        na_position="last",
-    ).reset_index(drop=True)
+    r["latest_valid_cri_date"] = r["stock_id"].map(
+        valid.groupby("stock_id")["date"].max()
+    )
 
+    r["stale_data"] = (
+        r["date"].lt(d["date"].max())
+        | pd.isna(asof)
+    )
+
+    r["ranking_age_days"] = (
+        (d["date"].max() - r["date"]).dt.days
+        if pd.notna(asof)
+        else np.nan
+    )
+
+    r["ranking_status"] = (
+        "Common Date"
+        if pd.notna(asof)
+        else "No Common Valid Date"
+    )
+
+    return r.sort_values(
+        ["rank", "stock_id"],
+        na_position="last"
+    ).reset_index(drop=True)
