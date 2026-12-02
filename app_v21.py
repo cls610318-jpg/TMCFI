@@ -990,7 +990,6 @@ with tabs[6]:
         "quality": "quality_v21.csv",
         "daily": "cri_daily_v21.csv",
         "weekly": "cri_weekly_v21.csv",
-        "ranking": "ranking_v21.csv",
     }
 
     for key, filename in files.items():
@@ -1043,4 +1042,26 @@ with tabs[6]:
         ],
     }
 
-        for key, filenames in groups.items():
+    for key, filenames in groups.items():
+
+        if key not in st.session_state:
+            continue
+
+        for data, filename in zip(
+            st.session_state[key],
+            filenames,
+        ):
+
+            if filename == "heatmap_v21.csv":
+
+                data = data.reset_index()
+
+            download(data, filename)
+
+
+st.divider()
+
+st.caption(
+    "TMCFI 2.1 | Taiwan Multi-Factor "
+    "Capital Flow Index | Research Edition"
+)
