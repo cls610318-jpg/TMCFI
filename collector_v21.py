@@ -28,7 +28,7 @@ MAX_RETRIES = 3
 CACHE_LIMIT = 512
 CACHE_TTL = 86400
 
-OTC_STOCKS = {"6121", "3163"}
+
 
 FACTOR_COLUMNS = [
     "foreign_net",
