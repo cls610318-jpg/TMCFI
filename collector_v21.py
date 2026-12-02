@@ -1,25 +1,34 @@
 
-# TMCFI 2.1.4 - Data Collector
+# TMCFI 2.1.5 - Data Collector
 
 import time
-import requests
-import pandas as pd
-import yfinance as yf
+import hashlib
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from collections import OrderedDict
+from threading import RLock
+
+import requests
+import pandas as pd
+import numpy as np
+import yfinance as yf
+
 from universe import STOCK_GROUPS
 
 
-VERSION = "2.1.4"
+VERSION = "2.1.5"
 
 START_DATE = "2019-10-01"
-
-OTC_STOCKS = {"6121", "3163"}
 
 API_URL = "https://api.finmindtrade.com/api/v4/data"
 
 MAX_RETRIES = 3
+
+CACHE_LIMIT = 512
+CACHE_TTL = 86400
+
+OTC_STOCKS = {"6121", "3163"}
 
 FACTOR_COLUMNS = [
     "foreign_net",
@@ -29,12 +38,20 @@ FACTOR_COLUMNS = [
     "short_balance",
 ]
 
+_CACHE = OrderedDict()
+_LOCK = RLock()
+_BLOCKED = {}
+
+
+class QuotaError(Exception):
+    pass
+
 
 def today_tw():
 
     return datetime.now(
         ZoneInfo("Asia/Taipei")
-    ).date().isoformat()
+    ).date()
 
 
 def normalize_date(value):
@@ -46,23 +63,98 @@ def normalize_date(value):
 
 def date_chunks(start, end):
 
-    current = pd.Timestamp(start)
-    last = pd.Timestamp(end)
+    current = pd.Timestamp(start).normalize()
+    finish = pd.Timestamp(end).normalize()
 
-    while current <= last:
+    while current <= finish:
 
-        stop = min(
-            current + pd.DateOffset(years=1)
-            - pd.Timedelta(days=1),
-            last,
+        boundary = pd.Timestamp(
+            year=current.year,
+            month=12,
+            day=31,
         )
+
+        last = min(boundary, finish)
 
         yield (
             normalize_date(current),
-            normalize_date(stop),
+            normalize_date(last),
         )
 
-        current = stop + pd.Timedelta(days=1)
+        current = last + pd.Timedelta(days=1)
+
+
+def token_key(token):
+
+    return hashlib.sha256(
+        str(token or "").encode()
+    ).hexdigest()
+
+
+def cache_get(key):
+
+    with _LOCK:
+
+        item = _CACHE.get(key)
+
+        if item is None:
+            return None
+
+        created, data = item
+
+        if time.monotonic() - created > CACHE_TTL:
+
+            _CACHE.pop(key, None)
+
+            return None
+
+        _CACHE.move_to_end(key)
+
+        return data.copy()
+
+
+def cache_set(key, data):
+
+    if data.empty:
+        return
+
+    with _LOCK:
+
+        _CACHE[key] = (
+            time.monotonic(),
+            data.copy(),
+        )
+
+        _CACHE.move_to_end(key)
+
+        while len(_CACHE) > CACHE_LIMIT:
+
+            _CACHE.popitem(last=False)
+
+
+def stock_info(info):
+
+    if isinstance(info, dict):
+
+        code = str(info["stock_id"])
+
+        return (
+            code,
+            info.get("name", code),
+            info.get("sector", ""),
+        )
+
+    code = str(info)
+
+    for sector, members in STOCK_GROUPS.items():
+
+        for key, name in members.items():
+
+            if str(key) == code:
+
+                return code, name, sector
+
+    return code, code, ""
 
 
 def fetch_stock(
@@ -72,9 +164,7 @@ def fetch_stock(
     end=None,
 ):
 
-    warnings = []
-
-    token = (token or "").strip()
+    code, name, sector = stock_info(info)
 
     start = normalize_date(start)
 
@@ -84,62 +174,54 @@ def fetch_stock(
 
     if start > end:
 
-        raise ValueError(
-            "開始日期不可晚於結束日期"
+        raise ValueError("開始日期晚於結束日期")
+
+    warnings = []
+
+    account = token_key(token)
+
+    def note(message):
+
+        warnings.append(str(message))
+
+    def get_chunk(dataset, a, b):
+
+        key = (
+            account,
+            dataset,
+            code,
+            a,
+            b,
         )
 
-    if end > today_tw():
+        cached = cache_get(key)
 
-        raise ValueError(
-            "結束日期不可晚於今日"
-        )
+        if cached is not None:
 
-    warnings.append(
-        f"Collector version: {VERSION}"
-    )
+            note(
+                f"{dataset} {a}~{b}: "
+                f"CACHE {len(cached)} rows"
+            )
 
-    warnings.append(
-        f"Requested period: {start} ~ {end}"
-    )
+            return cached
 
-    warnings.append(
-        "FinMind token: "
-        + ("provided" if token else "missing")
-    )
+        with _LOCK:
 
-    if isinstance(info, dict):
+            blocked_until = _BLOCKED.get(
+                account, 0
+            )
 
-        stock = str(info["stock_id"])
+        if time.monotonic() < blocked_until:
 
-        name = info.get("name", stock)
-
-        sector = info.get("sector", "")
-
-    else:
-
-        stock = str(info)
-
-        name = stock
-
-        sector = ""
-
-        for group, members in STOCK_GROUPS.items():
-
-            if stock in members:
-
-                name = members[stock]
-
-                sector = group
-
-                break
-
-    def get_chunk(dataset, date_start, date_end):
+            raise QuotaError(
+                "API quota cooldown"
+            )
 
         params = {
             "dataset": dataset,
-            "data_id": stock,
-            "start_date": date_start,
-            "end_date": date_end,
+            "data_id": code,
+            "start_date": a,
+            "end_date": b,
         }
 
         if token:
@@ -150,7 +232,7 @@ def fetch_stock(
 
             try:
 
-                r = requests.get(
+                response = requests.get(
                     API_URL,
                     params=params,
                     timeout=45,
@@ -158,422 +240,509 @@ def fetch_stock(
 
             except requests.RequestException:
 
-                if attempt + 1 < MAX_RETRIES:
+                if attempt + 1 == MAX_RETRIES:
 
-                    time.sleep(2 ** attempt)
+                    raise RuntimeError(
+                        "API connection failed"
+                    )
 
-                    continue
+                time.sleep(2 ** attempt)
 
-                raise ValueError(
-                    f"{dataset}: connection failed"
-                ) from None
+                continue
 
-            warnings.append(
-                f"{dataset}: HTTP {r.status_code}"
-            )
+            if response.status_code in (402, 429):
 
-            if r.status_code in (402, 429):
+                with _LOCK:
 
-                raise ValueError(
-                    f"{dataset}: HTTP {r.status_code}"
+                    _BLOCKED[account] = (
+                        time.monotonic() + 3600
+                    )
+
+                raise QuotaError(
+                    f"HTTP {response.status_code}"
                 )
 
-            if r.status_code >= 500:
+            if response.status_code >= 500:
 
-                if attempt + 1 < MAX_RETRIES:
+                if attempt + 1 == MAX_RETRIES:
 
-                    time.sleep(2 ** attempt)
+                    raise RuntimeError(
+                        f"HTTP {response.status_code}"
+                    )
 
-                    continue
+                time.sleep(2 ** attempt)
 
-            if r.status_code != 200:
+                continue
 
-                raise ValueError(
-                    f"{dataset}: HTTP {r.status_code}"
+            if response.status_code != 200:
+
+                raise RuntimeError(
+                    f"HTTP {response.status_code}"
                 )
 
             try:
 
-                result = r.json()
+                payload = response.json()
 
             except ValueError:
 
-                raise ValueError(
-                    f"{dataset}: invalid JSON"
-                ) from None
-
-            status = str(
-                result.get("status")
-            )
-
-            safe_status = (
-                status
-                if status.isdigit()
-                and len(status) <= 3
-                else "unknown"
-            )
-
-            if safe_status != "200":
-
-                raise ValueError(
-                    f"{dataset}: API status "
-                    f"{safe_status}"
+                raise RuntimeError(
+                    "Invalid API response"
                 )
 
-            a = pd.DataFrame(
-                result.get("data") or []
+            status = str(
+                payload.get("status", "")
             )
 
-            warnings.append(
-                f"{dataset}: "
-                f"{date_start} ~ {date_end}; "
-                f"{len(a)} rows"
+            if status in ("402", "429"):
+
+                with _LOCK:
+
+                    _BLOCKED[account] = (
+                        time.monotonic() + 3600
+                    )
+
+                raise QuotaError(
+                    f"API status {status}"
+                )
+
+            if status != "200":
+
+                raise RuntimeError(
+                    f"API status {status}"
+                )
+
+            data = pd.DataFrame(
+                payload.get("data", [])
             )
 
-            return a
+            if b < str(today_tw()):
 
-        raise ValueError(
-            f"{dataset}: retry failed"
+                cache_set(key, data)
+
+            note(
+                f"{dataset} {a}~{b}: "
+                f"{len(data)} rows"
+            )
+
+            return data
+
+        raise RuntimeError(
+            "API retries exhausted"
         )
 
     def get(dataset):
 
         frames = []
 
-        for date_start, date_end in date_chunks(
-            start, end
-        ):
+        for a, b in date_chunks(start, end):
 
-            a = get_chunk(
-                dataset,
-                date_start,
-                date_end,
-            )
+            try:
 
-            if not a.empty:
+                part = get_chunk(
+                    dataset, a, b
+                )
 
-                frames.append(a)
+                if not part.empty:
+
+                    frames.append(part)
+
+            except QuotaError:
+
+                note(
+                    f"{dataset} {a}~{b}: "
+                    "QUOTA_LIMIT; remaining "
+                    "chunks skipped"
+                )
+
+                break
+
+            except Exception as error:
+
+                note(
+                    f"{dataset} {a}~{b}: "
+                    f"FAILED {type(error).__name__}"
+                )
+
+                continue
 
         if not frames:
 
-            raise ValueError(
-                f"{dataset}: no data"
-            )
+            return pd.DataFrame()
 
-        a = pd.concat(
+        return pd.concat(
             frames,
             ignore_index=True,
-        ).drop_duplicates()
-
-        warnings.append(
-            f"{dataset}: total {len(a)} rows"
         )
 
-        return a
+    def dates(data):
 
-    def dates(a):
+        if data.empty or "date" not in data:
 
-        a = a.copy()
+            return pd.DataFrame()
 
-        a["date"] = pd.to_datetime(
-            a["date"],
+        data = data.copy()
+
+        data["date"] = pd.to_datetime(
+            data["date"],
             errors="coerce",
         ).dt.strftime("%Y-%m-%d")
 
-        a = a.dropna(
+        data = data.dropna(
             subset=["date"]
         )
 
-        a = a[
-            (a["date"] >= start)
-            & (a["date"] <= end)
+        return data[
+            (data["date"] >= start)
+            & (data["date"] <= end)
+        ].copy()
+
+    def numeric(series):
+
+        return pd.to_numeric(
+            series,
+            errors="coerce",
+        ).replace(
+            [np.inf, -np.inf],
+            np.nan,
+        )
+
+    def clean_price(data):
+
+        required = {
+            "date",
+            "adj_close",
+            "volume",
+        }
+
+        if not required.issubset(data.columns):
+
+            return pd.DataFrame()
+
+        data = dates(
+            data[
+                ["date", "adj_close", "volume"]
+            ]
+        )
+
+        if data.empty:
+
+            return data
+
+        data["adj_close"] = numeric(
+            data["adj_close"]
+        )
+
+        data["volume"] = numeric(
+            data["volume"]
+        )
+
+        data.loc[
+            data["volume"] < 0,
+            "volume",
+        ] = np.nan
+
+        data = data[
+            data["adj_close"] > 0
         ]
 
-        return a
+        if data["date"].duplicated().any():
 
-    def require(a, cols):
+            note("PRICE_DUPLICATE_DATES")
 
-        missing = [
-            c for c in cols
-            if c not in a.columns
-        ]
-
-        if missing:
-
-            raise ValueError(
-                "Missing columns: "
-                + ", ".join(missing)
+            data = data.drop_duplicates(
+                "date",
+                keep=False,
             )
 
-    def note_error(label, e):
-
-        msg = (
-            str(e)
-            if type(e) is ValueError
-            else ""
-        )
-
-        allowed = (
-            "Missing columns:",
-            "TaiwanStock",
-            "No valid price data",
-        )
-
-        safe_message = (
-            msg
-            if msg.startswith(allowed)
-            else type(e).__name__
-        )
-
-        warnings.append(
-            f"{label}: {safe_message}"
-        )
-
-    def clean_price(a):
-
-        require(
-            a,
-            ["date", "adj_close", "volume"],
-        )
-
-        a = dates(
-            a[["date", "adj_close", "volume"]]
-        )
-
-        for c in ["adj_close", "volume"]:
-
-            a[c] = pd.to_numeric(
-                a[c],
-                errors="coerce",
-            )
-
-        a = a.dropna(
-            subset=["adj_close"]
-        )
-
-        a = a[
-            a["adj_close"] > 0
-        ]
-
-        a = a.drop_duplicates(
+        return data.sort_values(
             "date"
-        ).sort_values("date")
+        ).reset_index(drop=True)
 
-        if a.empty:
-
-            raise ValueError(
-                "No valid price data"
-            )
-
-        return a
-
-    # =========================
-    # Price and volume
-    # =========================
-
-    try:
-
-        d = clean_price(
-            get("TaiwanStockPriceAdj").rename(
-                columns={
-                    "close": "adj_close",
-                    "Trading_Volume": "volume",
-                }
-            )
-        )
-
-        source = "FinMind"
-
-    except Exception as e:
-
-        note_error(
-            "FinMind price failed",
-            e,
-        )
-
-        d = None
+    def yahoo_price():
 
         suffixes = (
             [".TWO", ".TW"]
-            if stock in OTC_STOCKS
+            if code in OTC_STOCKS
             else [".TW", ".TWO"]
-        )
-
-        yahoo_end = normalize_date(
-            pd.Timestamp(end)
-            + pd.Timedelta(days=1)
         )
 
         for suffix in suffixes:
 
             try:
 
-                y = yf.Ticker(
-                    stock + suffix
-                ).history(
-                    start=start,
-                    end=yahoo_end,
-                    auto_adjust=True,
+                ticker = yf.Ticker(
+                    code + suffix
                 )
 
-                if y.empty:
+                data = ticker.history(
+                    start=start,
+                    end=normalize_date(
+                        pd.Timestamp(end)
+                        + pd.Timedelta(days=1)
+                    ),
+                    auto_adjust=True,
+                    actions=False,
+                )
+
+                if data.empty:
 
                     continue
 
-                d = clean_price(
-                    y.reset_index().rename(
-                        columns={
-                            "Date": "date",
-                            "Close": "adj_close",
-                            "Volume": "volume",
-                        }
-                    )
+                data = data.reset_index()
+
+                data = data.rename(
+                    columns={
+                        "Date": "date",
+                        "Close": "adj_close",
+                        "Volume": "volume",
+                    }
                 )
 
-                source = "Yahoo Finance"
+                if "date" in data:
 
-                break
+                    data["date"] = (
+                        pd.to_datetime(data["date"])
+                        .dt.strftime("%Y-%m-%d")
+                    )
 
-            except Exception:
+                data = clean_price(data)
 
-                continue
+                if not data.empty:
 
-        if d is None:
+                    return data
 
-            raise ValueError(
-                "FinMind and Yahoo price "
-                "download failed"
-            ) from None
+            except Exception as error:
 
-    warnings.append(
-        f"Price source: {source}; "
-        f"{len(d)} rows"
+                note(
+                    "YAHOO_FAILED "
+                    + type(error).__name__
+                )
+
+        return pd.DataFrame()
+
+    price_raw = get(
+        "TaiwanStockPriceAdj"
     )
 
-    def merge_factor(d, x, cols):
+    price = clean_price(
+        price_raw.rename(
+            columns={
+                "close": "adj_close",
+                "Trading_Volume": "volume",
+            }
+        )
+    )
 
-        x = x.drop_duplicates("date")
+    source = "FinMind"
+
+    if price.empty:
+
+        price = yahoo_price()
+
+        source = "Yahoo"
+
+    elif any(
+        "TaiwanStockPriceAdj" in w
+        and (
+            "FAILED" in w
+            or "QUOTA_LIMIT" in w
+        )
+        for w in warnings
+    ):
+
+        alternative = yahoo_price()
+
+        if len(alternative) > len(price):
+
+            price = alternative
+
+            source = "Yahoo"
+
+            note(
+                "PRICE_SOURCE_REPLACED: "
+                "Yahoo has more valid rows"
+            )
+
+    if price.empty:
+
+        note("NO_VALID_PRICE")
+
+        return pd.DataFrame(), warnings
+
+    d = price.copy()
+
+    def merge_factor(frame, columns):
+
+        nonlocal d
+
+        if frame.empty:
+
+            note(
+                "NO_FACTOR_DATA "
+                + ",".join(columns)
+            )
+
+            return
+
+        frame = dates(frame)
+
+        if frame.empty:
+
+            return
+
+        if frame["date"].duplicated().any():
+
+            note(
+                "FACTOR_DUPLICATE_DATES "
+                + ",".join(columns)
+            )
+
+            frame = frame.drop_duplicates(
+                "date",
+                keep=False,
+            )
+
+        available = [
+            c for c in columns
+            if c in frame.columns
+        ]
+
+        if not available:
+
+            return
 
         d = d.merge(
-            x[["date"] + cols],
+            frame[["date"] + available],
             on="date",
             how="left",
             validate="one_to_one",
         )
 
-        for c in cols:
+    institutional = dates(
+        get(
+            "TaiwanStockInstitutionalInvestorsBuySell"
+        )
+    )
 
-            count = d[c].notna().sum()
+    required = {
+        "date",
+        "name",
+        "buy",
+        "sell",
+    }
 
-            ratio = count / len(d)
+    if required.issubset(
+        institutional.columns
+    ):
 
-            latest = (
-                "available"
-                if pd.notna(d[c].iloc[-1])
-                else "missing"
-            )
-
-            warnings.append(
-                f"{c}: matched "
-                f"{count}/{len(d)}; "
-                f"coverage={ratio:.1%}; "
-                f"latest={latest}"
-            )
-
-        return d
-
-    # =========================
-    # Institutional investors
-    # =========================
-
-    try:
-
-        a = dates(
-            get(
-                "TaiwanStockInstitutional"
-                "InvestorsBuySell"
-            )
+        institutional["buy"] = numeric(
+            institutional["buy"]
         )
 
-        require(
-            a,
-            ["name", "buy", "sell"],
+        institutional["sell"] = numeric(
+            institutional["sell"]
         )
 
-        a["net"] = (
-            pd.to_numeric(
-                a["buy"],
-                errors="coerce",
-            )
-            -
-            pd.to_numeric(
-                a["sell"],
-                errors="coerce",
-            )
+        institutional["net"] = (
+            institutional["buy"]
+            - institutional["sell"]
         )
 
-        groups = {
-            "foreign_net": [
-                "Foreign_Investor"
-            ],
-            "trust_net": [
-                "Investment_Trust"
-            ],
-            "dealer_net": [
-                "Dealer_self",
-                "Dealer_Hedging",
-            ],
-        }
+        institutional = institutional.drop_duplicates()
 
-        for col, names in groups.items():
+        duplicate = institutional.duplicated(
+            ["date", "name"],
+            keep=False,
+        )
 
-            part = a[
-                a["name"].isin(names)
+        if duplicate.any():
+
+            note(
+                "INSTITUTIONAL_DUPLICATE_KEYS"
+            )
+
+            institutional = institutional[
+                ~duplicate
             ]
 
-            warnings.append(
-                f"{col}: "
-                f"{len(part)} source rows"
-            )
-
-            if part.empty:
-
-                continue
-
-            x = (
-                part.groupby("date")["net"]
-                .sum(min_count=1)
-                .rename(col)
-                .reset_index()
-            )
-
-            d = merge_factor(
-                d,
-                x,
-                [col],
-            )
-
-    except Exception as e:
-
-        note_error(
-            "Institutional data",
-            e,
+        pivot = institutional.pivot(
+            index="date",
+            columns="name",
+            values="net",
         )
 
-    # =========================
-    # Margin and short sale
-    # =========================
-
-    try:
-
-        a = dates(
-            get(
-                "TaiwanStockMargin"
-                "PurchaseShortSale"
-            )
+        factors = pd.DataFrame(
+            index=pivot.index
         )
 
-        a = a.rename(
+        mapping = {
+            "Foreign_Investor": "foreign_net",
+            "Investment_Trust": "trust_net",
+        }
+
+        for original, target in mapping.items():
+
+            if original in pivot.columns:
+
+                factors[target] = pivot[
+                    original
+                ]
+
+            else:
+
+                note(
+                    "MISSING_CATEGORY "
+                    + original
+                )
+
+        dealer_columns = [
+            "Dealer_self",
+            "Dealer_Hedging",
+        ]
+
+        if all(
+            c in pivot.columns
+            for c in dealer_columns
+        ):
+
+            factors["dealer_net"] = (
+                pivot[dealer_columns].sum(
+                    axis=1,
+                    min_count=2,
+                )
+            )
+
+        else:
+
+            note(
+                "DEALER_COMPONENT_MISSING"
+            )
+
+        merge_factor(
+            factors.reset_index(),
+            [
+                "foreign_net",
+                "trust_net",
+                "dealer_net",
+            ],
+        )
+
+    else:
+
+        note(
+            "INSTITUTIONAL_DATA_UNAVAILABLE"
+        )
+
+    margin = dates(
+        get(
+            "TaiwanStockMarginPurchaseShortSale"
+        )
+    )
+
+    if not margin.empty:
+
+        margin = margin.rename(
             columns={
                 "MarginPurchaseTodayBalance":
                     "margin_balance",
@@ -582,123 +751,110 @@ def fetch_stock(
             }
         )
 
-        for c in [
+        columns = [
             "margin_balance",
             "short_balance",
-        ]:
+        ]
 
-            if c not in a.columns:
+        for col in columns:
 
-                warnings.append(
-                    f"Missing columns: {c}"
+            if col in margin.columns:
+
+                margin[col] = numeric(
+                    margin[col]
                 )
 
-                continue
+                margin.loc[
+                    margin[col] < 0,
+                    col,
+                ] = np.nan
 
-            a[c] = pd.to_numeric(
-                a[c],
-                errors="coerce",
-            )
-
-            d = merge_factor(
-                d,
-                a,
-                [c],
-            )
-
-    except Exception as e:
-
-        note_error(
-            "Margin data",
-            e,
+        merge_factor(
+            margin,
+            columns,
         )
 
-    # =========================
-    # Data quality diagnostics
-    # =========================
+    else:
+
+        note("MARGIN_DATA_UNAVAILABLE")
 
     for col in FACTOR_COLUMNS:
 
         if col not in d.columns:
 
-            d[col] = float("nan")
+            d[col] = np.nan
 
-        d[col] = pd.to_numeric(
-            d[col],
-            errors="coerce",
-        )
-
-        valid = d.loc[
-            d[col].notna(),
-            "date",
-        ]
-
-        if valid.empty:
-
-            warnings.append(
-                f"{col}: unavailable"
-            )
-
-        else:
-
-            warnings.append(
-                f"{col}: "
-                f"first={valid.min()}; "
-                f"last={valid.max()}; "
-                f"valid={len(valid)}"
-            )
-
-    d["stock_id"] = stock
-
+    d["stock_id"] = code
     d["name"] = name
-
     d["sector"] = sector
-
     d["market"] = "TW"
-
     d["price_source"] = source
 
     d = d.sort_values(
         "date"
     ).reset_index(drop=True)
 
-    warnings.append(
-        f"Actual period: "
-        f"{d['date'].min()} ~ "
-        f"{d['date'].max()}"
-    )
+    for col in ["volume"] + FACTOR_COLUMNS:
 
-    warnings.append(
-        f"Trading rows: {len(d)}"
-    )
+        valid = d[col].notna()
 
-    for col in [
-        "volume"
-    ] + FACTOR_COLUMNS:
+        count = int(valid.sum())
 
-        ratio = d[col].notna().mean()
-
-        warnings.append(
-            f"Final coverage {col}: "
-            f"{ratio:.1%}"
+        coverage = (
+            round(valid.mean() * 100, 2)
+            if len(d) else 0
         )
+
+        first = (
+            d.loc[valid, "date"].min()
+            if count else None
+        )
+
+        last = (
+            d.loc[valid, "date"].max()
+            if count else None
+        )
+
+        note(
+            f"{col}: "
+            f"{count}/{len(d)} rows; "
+            f"coverage={coverage}%; "
+            f"first={first}; last={last}"
+        )
+
+    complete = d[
+        ["volume"] + FACTOR_COLUMNS
+    ].notna().all(axis=1)
+
+    note(
+        "SIX_FACTOR_COMPLETE="
+        + str(
+            round(complete.mean() * 100, 2)
+        )
+        + "%"
+    )
+
+    note(
+        f"PRICE_SOURCE={source}; "
+        f"PRICE_ROWS={len(d)}"
+    )
 
     return d, warnings
 
 
 def fetch(
-    stock,
+    info,
     token="",
     start=START_DATE,
     end=None,
 ):
 
     return fetch_stock(
-        stock,
+        info,
         token=token,
         start=start,
         end=end,
     )
 
 
-# END OF TMCFI COLLECTOR V2.1.4
+# END OF TMCFI COLLECTOR V2.1.5
