@@ -10,7 +10,10 @@ def repair_volume(d, stock, warnings):
     changed = 0
     missing = 0
 
-    d["volume_original"] = d["volume"]
+    if "volume_original" not in d.columns:
+           d["volume_original"] = 
+d["volume"].copy()
+       
     d["volume_source"] = "UNVERIFIED"
 
     for i in d.index:
