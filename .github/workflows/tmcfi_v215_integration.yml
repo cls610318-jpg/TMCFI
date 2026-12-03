@@ -1,0 +1,146 @@
+name: TMCFI V2.1.5 Integration
+
+on:
+  push:
+    branches:
+      - 'codespace-fuzzy-waddle-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  integration-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Backtest integration
+        run: |
+          python - <<'PY'
+          import pandas as pd
+          import numpy as np
+          import backtest_v21 as b
+          import optimizer_v21 as o
+
+          dates = pd.bdate_range(
+              "2023-01-02", periods=80
+          )
+
+          prices = np.concatenate([
+              np.full(20, 100.0),
+              np.full(20, 85.0),
+              np.full(40, 100.0)
+          ])
+
+          daily = pd.DataFrame({
+              "date": dates,
+              "stock_id": "TEST",
+              "sector": "TEST",
+              "adj_close": prices,
+              "cri": 75.0
+          })
+
+          events = b.build_events(daily)
+
+          assert not events.empty
+          assert events["event_id"].is_unique
+
+          event = events.iloc[0]
+
+          assert np.isclose(
+              event["past_return"], -0.15
+          )
+
+          assert np.isclose(
+              event["future_return"],
+              100 / 85 - 1
+          )
+
+          assert np.isclose(
+              event["trade_return"],
+              (100 / 85) * 0.994 - 1
+          )
+
+          assert event["entry_date"] > event["date"]
+          assert event["exit_date"] > event["entry_date"]
+
+          print("EVENT AND RETURN PASS")
+
+          result = b.evaluate(
+              events, threshold=60,
+              lag=5, full=False
+          )
+
+          assert result["signals"] > 0
+          assert result["success_rate"] == 1.0
+
+          print("EVALUATE PASS")
+
+          rejected = b.evaluate(
+              events, threshold=90,
+              lag=5, full=False
+          )
+
+          assert rejected["signals"] == 0
+
+          print("THRESHOLD PASS")
+
+          events2, summary, stocks, sectors = (
+              b.run_backtest(daily)
+          )
+
+          assert not events2.empty
+          assert not summary.empty
+          assert not stocks.empty
+          assert not sectors.empty
+
+          print("BACKTEST PIPELINE PASS")
+
+          assert o.count_combinations() == 231
+
+          results = o.optimize(
+              daily,
+              grid={
+                  "threshold": [60, 90],
+                  "lag": [0, 5]
+              },
+              train_start="2023-01-01",
+              train_end="2023-12-31"
+          )
+
+          assert len(results) == 4
+          assert not results["eligible"].any()
+          assert o.select_candidates(results).empty
+
+          print("OPTIMIZER PASS")
+          print("SAMPLE QUALITY GATE PASS")
+
+          cutoff = dates[30]
+
+          limited = o.optimize(
+              daily,
+              grid={
+                  "threshold": [60],
+                  "lag": [5]
+              },
+              train_start="2023-01-01",
+              train_end=str(cutoff.date())
+          )
+
+          assert limited.iloc[0]["signals"] == 0
+
+          print("TRAINING CUTOFF PASS")
+          print("TMCFI INTEGRATION PASS")
+          PY
