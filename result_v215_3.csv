@@ -1,0 +1,2 @@
+lag,threshold,total_events,samples,signals,baseline,success_rate,lift,mean_future_return,mean_trade_return,trade_win_rate,profit_factor,stock_count,trade_samples,sample_status,median_trade_return,mean_win,mean_loss,payoff_ratio,expectancy,return_std,best_return,worst_return,return_p05,return_p95,return_ci_low,return_ci_high,win_ci_low,win_ci_high,stock_ci_low,stock_ci_high,month_ci_low,month_ci_high,sector
+5,60,14,13,0,0.46153846153846156,,,,,,,0,0,Insufficient,,,,,,,,,,,,,,,,,,,半導體

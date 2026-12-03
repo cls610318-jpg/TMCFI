@@ -143,6 +143,15 @@ def fetch_stock(info, token="", start=START_DATE):
     d["sector"] = sector
     d["market"] = "TW"
     d["price_source"] = source
+    # V2.1.5 data quality guard
+    cols = ["foreign_net", "trust_net", "dealer_net",
+            "margin_balance", "short_balance"]
+    from volume_repair_v215 import repair_volume
+    d = repair_volume(d, stock, warnings)
+    bad = d["volume"].eq(0) & d[cols].isna().all(axis=1)
+    if bad.any():
+        warnings.append(f"Excluded {int(bad.sum())} suspect zero-volume rows")
+        d = d.loc[~bad].copy()
     return d.reset_index(drop=True), warnings
 
 

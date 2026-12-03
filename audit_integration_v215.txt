@@ -1,0 +1,1056 @@
+
+# TMCFI 2.1 - Cross Stock Backtest
+
+import pandas as pd
+import numpy as np
+import statistics_v215 as stats
+
+VERSION = "2.1.5"
+
+DEFAULT_PARAMS = {
+    "before": 20,
+    "after": 20,
+    "fall": 10,
+    "rise": 8,
+    "threshold": 60,
+    "lag": 5,
+    "cooldown": 20,
+    "cost": 0.6,
+}
+
+
+def build_events(
+    daily,
+    before=20,
+    after=20,
+    fall=10,
+    rise=8,
+    cooldown=20,
+    cost=0.6,
+    start="2020-01-01",
+):
+
+    if min(before, after) < 1:
+        raise ValueError("Invalid window")
+
+    if not 0 < fall < 100 or rise <= 0:
+        raise ValueError("Invalid return target")
+
+    if cooldown < 0 or not 0 <= cost < 100:
+        raise ValueError("Invalid parameters")
+
+    if daily.empty:
+        return pd.DataFrame()
+
+    d = daily.copy()
+
+    d["date"] = pd.to_datetime(
+        d["date"],
+        errors="raise",
+    )
+
+    if d["date"].isna().any():
+        raise ValueError("Invalid dates")
+
+    if d.duplicated(
+        ["stock_id", "date"]
+    ).any():
+        raise ValueError("Duplicate stock dates")
+
+    frames = []
+
+    for stock, g in d.groupby("stock_id"):
+
+        g = g.sort_values("date")
+        g = g.reset_index(drop=True)
+
+        c = pd.to_numeric(
+            g["adj_close"],
+            errors="coerce",
+        )
+
+        if (
+            c.isna().any()
+            or (c <= 0).any()
+            or not np.isfinite(c).all()
+        ):
+            raise ValueError(
+                f"Invalid prices: {stock}"
+            )
+
+        past = c / c.shift(before) - 1
+
+        future = (
+            c.shift(-after) / c - 1
+        )
+
+        # Next session close entry proxy
+
+        entry = c.shift(-1)
+
+        exit_price = c.shift(
+            -(after + 1)
+        )
+
+        trade_return = (
+            exit_price / entry
+        ) * (1 - cost / 100) - 1
+
+        eligible = (
+            (past <= -fall / 100)
+            & (
+                g["date"]
+                >= pd.Timestamp(start)
+            )
+        )
+
+        selected = []
+        last = -1000000
+
+        gap = max(
+            cooldown,
+            after + 1,
+        )
+
+        for i in np.flatnonzero(
+            eligible.to_numpy()
+        ):
+
+            if i - last >= gap:
+
+                selected.append(i)
+                last = i
+
+        if not selected:
+            continue
+
+        e = g.iloc[selected].copy()
+
+        e["past_return"] = (
+            past.loc[selected]
+        )
+
+        e["future_return"] = (
+            future.loc[selected]
+        )
+
+        e["trade_return"] = (
+            trade_return.loc[selected]
+        )
+
+        e["entry_date"] = (
+            g["date"].shift(-1)
+            .loc[selected]
+        )
+
+        e["outcome_date"] = (
+            g["date"].shift(-after)
+            .loc[selected]
+        )
+
+        e["exit_date"] = (
+            g["date"].shift(-(after + 1))
+            .loc[selected]
+        )
+
+        e["success"] = (
+            e["future_return"] >= rise / 100
+        ).where(
+            e["future_return"].notna()
+        )
+
+        e["status"] = np.select(
+            [
+                e["future_return"].isna(),
+                e["future_return"] >= rise / 100,
+            ],
+            [
+                "pending",
+                "success",
+            ],
+            default="failure",
+        )
+
+        e["event_id"] = (
+            e["stock_id"].astype(str)
+            + "_"
+            + e["date"].dt.strftime("%Y%m%d")
+        )
+
+        # Store historical CRI for each lag
+
+        for lag in range(21):
+
+            e[f"cri_lag_{lag}"] = (
+                g["cri"].shift(lag)
+                .loc[selected]
+            )
+
+            e[f"signal_date_{lag}"] = (
+                g["date"].shift(lag)
+                .loc[selected]
+            )
+
+        frames.append(e)
+
+    if not frames:
+        return pd.DataFrame()
+
+    return pd.concat(
+        frames,
+        ignore_index=True,
+    ).sort_values(
+        ["date", "stock_id"]
+    ).reset_index(drop=True)
+
+
+def evaluate(
+    events,
+    threshold=60,
+    lag=5,
+):
+
+    if not 0 <= lag <= 20:
+        raise ValueError("Invalid lag")
+
+    if not 0 <= threshold <= 100:
+        raise ValueError("Invalid threshold")
+
+    result = {
+        "lag": lag,
+        "threshold": threshold,
+        "total_events": len(events),
+        "samples": 0,
+        "signals": 0,
+        "baseline": np.nan,
+        "success_rate": np.nan,
+        "lift": np.nan,
+        "mean_future_return": np.nan,
+        "mean_trade_return": np.nan,
+        "trade_win_rate": np.nan,
+        "profit_factor": np.nan,
+        "stock_count": 0,
+        "trade_samples": 0,
+        "sample_status": "Insufficient",
+    }
+
+    result.update(stats.return_statistics([]))
+    result.update(dict.fromkeys(["stock_ci_low","stock_ci_high","month_ci_low","month_ci_high"], np.nan))
+
+    if events.empty:
+        return result
+
+    col = f"cri_lag_{lag}"
+
+    valid = events[
+        events["future_return"].notna()
+        & events[col].notna()
+    ].copy()
+
+    signals = valid[
+        valid[col] >= threshold
+    ].copy()
+
+    result["samples"] = len(valid)
+    result["signals"] = len(signals)
+
+    if not valid.empty:
+
+        result["baseline"] = float(
+            valid["success"].mean()
+        )
+
+    if signals.empty:
+        return result
+
+    result["success_rate"] = float(
+        signals["success"].mean()
+    )
+
+    result["lift"] = (
+        result["success_rate"]
+        - result["baseline"]
+    )
+
+    result["mean_future_return"] = (
+        signals["future_return"].mean()
+    )
+
+    result["stock_count"] = (
+        signals["stock_id"].nunique()
+    )
+
+    result.update(stats.return_statistics(signals["trade_return"]))
+    result["trade_win_rate"] /= 100
+    result["win_ci_low"] /= 100
+    result["win_ci_high"] /= 100
+    result["stock_ci_low"], result["stock_ci_high"] = stats.cluster_bootstrap_mean(signals["trade_return"], signals["stock_id"])
+    result["month_ci_low"], result["month_ci_high"] = stats.cluster_bootstrap_mean(signals["trade_return"], pd.to_datetime(signals["date"]).dt.to_period("M"))
+    returns = (
+        signals["trade_return"].dropna()
+    )
+
+    result["trade_samples"] = len(returns)
+
+    if not returns.empty:
+
+        result["mean_trade_return"] = (
+            returns.mean()
+        )
+
+        result["trade_win_rate"] = (
+            (returns > 0).mean()
+        )
+
+        gains = returns[
+            returns > 0
+        ].sum()
+
+        losses = -returns[
+            returns < 0
+        ].sum()
+
+        if losses > 0:
+
+            result["profit_factor"] = (
+                gains / losses
+            )
+
+        elif gains > 0:
+
+            result["profit_factor"] = np.inf
+
+    if (
+        len(signals) >= 100
+        and result["stock_count"] >= 10
+    ):
+
+        result["sample_status"] = (
+            "Research Ready"
+        )
+
+    elif (
+        len(signals) >= 30
+        and result["stock_count"] >= 5
+    ):
+
+        result["sample_status"] = (
+            "Preliminary"
+        )
+
+    result["sample_status"] = stats.sample_quality(result["samples"], result["signals"], result["stock_count"], pd.to_datetime(signals["date"]).dt.to_period("M").nunique())
+    return result
+
+
+def evaluate_by_stock(
+    events,
+    threshold=60,
+    lag=5,
+):
+
+    if events.empty:
+        return pd.DataFrame()
+
+    rows = []
+
+    for stock, g in events.groupby(
+        "stock_id"
+    ):
+
+        row = evaluate(
+            g,
+            threshold,
+            lag,
+        )
+
+        row["stock_id"] = stock
+
+        if "name" in g.columns:
+            row["name"] = g["name"].iloc[0]
+
+        if "sector" in g.columns:
+            row["sector"] = g["sector"].iloc[0]
+
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+def evaluate_by_sector(
+    events,
+    threshold=60,
+    lag=5,
+):
+
+    if events.empty:
+        return pd.DataFrame()
+
+    if "sector" not in events.columns:
+        return pd.DataFrame()
+
+    rows = []
+
+    for sector, g in events.groupby(
+        "sector"
+    ):
+
+        row = evaluate(
+            g,
+            threshold,
+            lag,
+        )
+
+        row["sector"] = sector
+
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+def run_backtest(
+    daily,
+    before=20,
+    after=20,
+    fall=10,
+    rise=8,
+    threshold=60,
+    lag=5,
+    cooldown=20,
+    cost=0.6,
+    start="2020-01-01",
+):
+
+    events = build_events(
+        daily,
+        before=before,
+        after=after,
+        fall=fall,
+        rise=rise,
+        cooldown=cooldown,
+        cost=cost,
+        start=start,
+    )
+
+    summary = pd.DataFrame([
+        evaluate(
+            events,
+            threshold,
+            lag,
+        )
+    ])
+
+    by_stock = evaluate_by_stock(
+        events,
+        threshold,
+        lag,
+    )
+
+    by_sector = evaluate_by_sector(
+        events,
+        threshold,
+        lag,
+    )
+
+    return (
+        events,
+        summary,
+        by_stock,
+        by_sector,
+    )
+
+
+# TMCFI 2.1.5 - Statistics Engine
+
+import numpy as np
+import pandas as pd
+
+VERSION = "2.1.5"
+BOOTSTRAP_ITERATIONS = 2000
+RANDOM_SEED = 42
+
+
+def clean_values(values):
+    s = pd.to_numeric(
+        pd.Series(values), errors="coerce"
+    )
+    return s.replace(
+        [np.inf, -np.inf], np.nan
+    ).dropna().to_numpy(dtype=float)
+
+
+def wilson_interval(successes, n, z=1.96):
+    if n <= 0:
+        return np.nan, np.nan
+
+    if not 0 <= successes <= n:
+        raise ValueError("Invalid successes")
+
+    p = successes / n
+    d = 1 + z**2 / n
+    center = (p + z**2 / (2*n)) / d
+    margin = z * np.sqrt(
+        p*(1-p)/n + z**2/(4*n**2)
+    ) / d
+
+    return (
+        max(0.0, center-margin),
+        min(1.0, center+margin)
+    )
+
+
+def bootstrap_mean(
+    values,
+    iterations=BOOTSTRAP_ITERATIONS,
+    seed=RANDOM_SEED
+):
+    x = clean_values(values)
+
+    if len(x) < 2:
+        return np.nan, np.nan
+
+    rng = np.random.default_rng(seed)
+
+    means = [
+        rng.choice(
+            x, size=len(x), replace=True
+        ).mean()
+        for _ in range(iterations)
+    ]
+
+    return tuple(
+        np.percentile(means, [2.5, 97.5])
+    )
+
+
+def cluster_bootstrap_mean(
+    values,
+    clusters,
+    iterations=BOOTSTRAP_ITERATIONS,
+    seed=RANDOM_SEED
+):
+    df = pd.DataFrame({
+        "value": pd.to_numeric(
+            pd.Series(values).reset_index(drop=True),
+            errors="coerce"
+        ),
+        "cluster": pd.Series(
+            clusters
+        ).reset_index(drop=True)
+    })
+
+    df = df.replace(
+        [np.inf, -np.inf], np.nan
+    ).dropna()
+
+    groups = [
+        g["value"].to_numpy()
+        for _, g in df.groupby("cluster")
+    ]
+
+    n = len(groups)
+
+    if n < 2:
+        return np.nan, np.nan
+
+    rng = np.random.default_rng(seed)
+    means = []
+
+    for _ in range(iterations):
+        ids = rng.integers(0, n, size=n)
+        sample = np.concatenate(
+            [groups[i] for i in ids]
+        )
+        means.append(sample.mean())
+
+    return tuple(
+        np.percentile(means, [2.5, 97.5])
+    )
+
+
+def return_statistics(values):
+    x = clean_values(values)
+    n = len(x)
+
+    result = {
+        "trade_samples": n,
+        "mean_trade_return": np.nan,
+        "median_trade_return": np.nan,
+        "trade_win_rate": np.nan,
+        "mean_win": np.nan,
+        "mean_loss": np.nan,
+        "payoff_ratio": np.nan,
+        "profit_factor": np.nan,
+        "expectancy": np.nan,
+        "return_std": np.nan,
+        "best_return": np.nan,
+        "worst_return": np.nan,
+        "return_p05": np.nan,
+        "return_p95": np.nan,
+        "return_ci_low": np.nan,
+        "return_ci_high": np.nan,
+        "win_ci_low": np.nan,
+        "win_ci_high": np.nan
+    }
+
+    if n == 0:
+        return result
+
+    wins = x[x > 0]
+    losses = x[x < 0]
+
+    avg_win = (
+        wins.mean() if len(wins) else np.nan
+    )
+    avg_loss = (
+        losses.mean() if len(losses) else np.nan
+    )
+
+    gross_profit = wins.sum()
+    gross_loss = abs(losses.sum())
+
+    low, high = bootstrap_mean(x)
+    wlow, whigh = wilson_interval(
+        len(wins), n
+    )
+
+    result.update({
+        "mean_trade_return": x.mean(),
+        "median_trade_return": np.median(x),
+        "trade_win_rate": len(wins)/n*100,
+        "mean_win": avg_win,
+        "mean_loss": avg_loss,
+        "payoff_ratio": (
+            avg_win / abs(avg_loss)
+            if len(wins) and len(losses)
+            else np.nan
+        ),
+        "profit_factor": (
+            gross_profit / gross_loss
+            if gross_loss > 0
+            else np.inf if gross_profit > 0
+            else np.nan
+        ),
+        "expectancy": x.mean(),
+        "return_std": (
+            x.std(ddof=1)
+            if n > 1 else np.nan
+        ),
+        "best_return": x.max(),
+        "worst_return": x.min(),
+        "return_p05": np.percentile(x, 5),
+        "return_p95": np.percentile(x, 95),
+        "return_ci_low": low,
+        "return_ci_high": high,
+        "win_ci_low": wlow*100,
+        "win_ci_high": whigh*100
+    })
+
+    return result
+
+
+def sample_quality(
+    samples,
+    signals,
+    stock_count=0,
+    month_count=0
+):
+    if samples < 30 or signals < 10:
+        return "Insufficient"
+
+    if (
+        samples < 100
+        or signals < 30
+        or stock_count < 5
+        or month_count < 6
+    ):
+        return "Preliminary"
+
+    return "Research Ready"
+
+
+if __name__ == "__main__":
+    result = return_statistics(
+        [5, -3, 8, -2, 4]
+    )
+
+    assert result["trade_samples"] == 5
+    assert result["trade_win_rate"] == 60
+    assert np.isclose(
+        result["mean_trade_return"], 2.4
+    )
+    assert np.isclose(
+        result["profit_factor"], 3.4
+    )
+
+    print("TMCFI Statistics Version:", VERSION)
+    print("PASS: Statistics basic tests")
+
+# TMCFI 2.1 - Parameter Optimizer
+
+import itertools
+import math
+import pandas as pd
+import numpy as np
+
+from backtest_v21 import build_events, evaluate
+
+VERSION = "2.1"
+
+DEFAULT_GRID = {
+    "before": [20],
+    "after": [20],
+    "fall": [10],
+    "rise": [8],
+    "threshold": list(range(40, 91, 5)),
+    "lag": list(range(21)),
+}
+
+MAX_COMBINATIONS = 5000
+
+
+def count_combinations(grid=None):
+
+    grid = (
+        DEFAULT_GRID
+        if grid is None
+        else grid
+    )
+
+    return math.prod(
+        len(values)
+        for values in grid.values()
+    )
+
+
+def wilson_lower(success_rate, samples):
+
+    if samples <= 0:
+        return np.nan
+
+    if not np.isfinite(success_rate):
+        return np.nan
+
+    z = 1.96
+    p = float(success_rate)
+    n = float(samples)
+
+    denominator = 1 + z * z / n
+
+    center = p + z * z / (2 * n)
+
+    margin = z * math.sqrt(
+        p * (1 - p) / n
+        + z * z / (4 * n * n)
+    )
+
+    return max(
+        0.0,
+        (center - margin) / denominator
+    )
+
+
+def research_score(row):
+
+    signals = row.get("signals", 0)
+    stocks = row.get("stock_count", 0)
+
+    if signals < 30 or stocks < 5:
+        return np.nan
+
+    if row.get("trade_samples", 0) < 30:
+        return np.nan
+
+    lift = row.get("lift", np.nan)
+
+    trade_return = row.get(
+        "mean_trade_return",
+        np.nan,
+    )
+
+    lower = row.get(
+        "wilson_lower",
+        np.nan,
+    )
+
+    baseline = row.get(
+        "baseline",
+        np.nan,
+    )
+
+    values = [
+        lift,
+        trade_return,
+        lower,
+        baseline,
+    ]
+
+    if not np.isfinite(values).all():
+        return np.nan
+
+    sample_weight = min(
+        signals / 100,
+        1.0,
+    )
+
+    stock_weight = min(
+        stocks / 10,
+        1.0,
+    )
+
+    score = (
+        0.40 * lift
+        + 0.35 * trade_return
+        + 0.25 * (lower - baseline)
+    )
+
+    reliability = (
+        sample_weight * stock_weight
+    )
+
+    if score >= 0:
+        score *= reliability
+    else:
+        score /= reliability
+
+    return round(score * 100, 4)
+
+
+def optimize(
+    daily,
+    grid=None,
+    train_start="2020-01-01",
+    train_end="2023-12-31",
+    cooldown=20,
+    cost=0.6,
+    max_combinations=MAX_COMBINATIONS,
+    progress=None,
+):
+
+    settings = {
+        key: list(values)
+        for key, values in DEFAULT_GRID.items()
+    }
+
+    if grid is not None:
+
+        unknown = set(grid) - set(settings)
+
+        if unknown:
+            raise ValueError(
+                "Unknown grid parameters"
+            )
+
+        for key, values in grid.items():
+
+            settings[key] = list(
+                dict.fromkeys(values)
+            )
+
+    if any(
+        not values
+        for values in settings.values()
+    ):
+        raise ValueError("Empty grid")
+
+    total = count_combinations(settings)
+
+    if total > max_combinations:
+        raise ValueError(
+            f"Too many combinations: {total}"
+        )
+
+    if daily.empty:
+        return pd.DataFrame()
+
+    start = pd.Timestamp(train_start)
+    end = pd.Timestamp(train_end)
+
+    if start > end:
+        raise ValueError("Invalid training dates")
+
+    d = daily.copy()
+
+    d["date"] = pd.to_datetime(
+        d["date"],
+        errors="raise",
+    )
+
+    # Exclude all data after training cutoff.
+
+    d = d[d["date"] <= end].copy()
+
+    if d.empty:
+        return pd.DataFrame()
+
+    rows = []
+    completed = 0
+
+    event_grid = itertools.product(
+        settings["before"],
+        settings["after"],
+        settings["fall"],
+        settings["rise"],
+    )
+
+    for before, after, fall, rise in event_grid:
+
+        events = build_events(
+            d,
+            before=before,
+            after=after,
+            fall=fall,
+            rise=rise,
+            cooldown=cooldown,
+            cost=cost,
+            start=train_start,
+        )
+
+        if not events.empty:
+
+            # Require all outcomes and trades
+            # to finish inside training period.
+
+            events = events[
+                (events["date"] >= start)
+                & (events["date"] <= end)
+                & (events["outcome_date"] <= end)
+                & (events["exit_date"] <= end)
+                & events["trade_return"].notna()
+            ].copy()
+
+        for threshold, lag in itertools.product(
+            settings["threshold"],
+            settings["lag"],
+        ):
+
+            row = evaluate(
+                events,
+                threshold=threshold,
+                lag=lag,
+            )
+
+            row.update({
+                "before": before,
+                "after": after,
+                "fall": fall,
+                "rise": rise,
+                "cooldown": cooldown,
+                "cost": cost,
+                "train_start": train_start,
+                "train_end": train_end,
+            })
+
+            row["wilson_lower"] = wilson_lower(
+                row["success_rate"],
+                row["signals"],
+            )
+
+            row["research_score"] = (
+                research_score(row)
+            )
+
+            row["eligible"] = bool(
+                row["signals"] >= 30
+                and row["stock_count"] >= 5
+                and row["trade_samples"] >= 30
+                and np.isfinite(
+                    row["research_score"]
+                )
+            )
+
+            rows.append(row)
+
+            completed += 1
+
+            if progress is not None:
+                progress(completed, total)
+
+    result = pd.DataFrame(rows)
+
+    if result.empty:
+        return result
+
+    result = result.sort_values(
+        [
+            "eligible",
+            "research_score",
+            "signals",
+            "stock_count",
+        ],
+        ascending=[
+            False,
+            False,
+            False,
+            False,
+        ],
+        na_position="last",
+    ).reset_index(drop=True)
+
+    result["rank"] = np.nan
+
+    mask = result["eligible"]
+
+    result.loc[mask, "rank"] = (
+        np.arange(1, mask.sum() + 1)
+    )
+
+    return result
+
+
+def select_candidates(
+    results,
+    top_n=10,
+    min_signals=30,
+    min_stocks=5,
+):
+
+    if results.empty:
+        return pd.DataFrame()
+
+    candidates = results[
+        results["eligible"]
+        & (results["signals"] >= min_signals)
+        & (results["stock_count"] >= min_stocks)
+        & (results["lift"] > 0)
+        & (results["mean_trade_return"] > 0)
+        & (results["research_score"] > 0)
+    ].copy()
+
+    return candidates.sort_values(
+        "research_score",
+        ascending=False,
+    ).head(top_n).reset_index(drop=True)
+
+
+def parameter_heatmap(
+    results,
+    metric="research_score",
+    before=20,
+    after=20,
+    fall=10,
+    rise=8,
+):
+
+    if results.empty:
+        return pd.DataFrame()
+
+    d = results[
+        (results["before"] == before)
+        & (results["after"] == after)
+        & (results["fall"] == fall)
+        & (results["rise"] == rise)
+    ].copy()
+
+    if d.empty:
+        return pd.DataFrame()
+
+    if metric not in d.columns:
+        raise ValueError("Unknown metric")
+
+    return d.pivot_table(
+        index="lag",
+        columns="threshold",
+        values=metric,
+        aggfunc="first",
+    ).sort_index()
+

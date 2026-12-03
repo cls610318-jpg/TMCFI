@@ -8,7 +8,7 @@ import numpy as np
 
 from backtest_v21 import build_events, evaluate
 
-VERSION = "2.1"
+VERSION = "2.1.5"
 
 DEFAULT_GRID = {
     "before": [20],
@@ -68,7 +68,11 @@ def research_score(row):
     signals = row.get("signals", 0)
     stocks = row.get("stock_count", 0)
 
-    if signals < 30 or stocks < 5:
+    if (
+        signals < 30
+        or stocks < 5
+        or row.get("sample_status") != "Research Ready"
+    ):
         return np.nan
 
     if row.get("trade_samples", 0) < 30:
@@ -241,6 +245,7 @@ def optimize(
                 events,
                 threshold=threshold,
                 lag=lag,
+                full=False,
             )
 
             row.update({
@@ -264,7 +269,8 @@ def optimize(
             )
 
             row["eligible"] = bool(
-                row["signals"] >= 30
+                row["sample_status"] == "Research Ready"
+                and row["signals"] >= 30
                 and row["stock_count"] >= 5
                 and row["trade_samples"] >= 30
                 and np.isfinite(
@@ -368,3 +374,69 @@ def parameter_heatmap(
         aggfunc="first",
     ).sort_index()
 
+
+
+def validate_candidates_full(daily, candidates):
+    if candidates.empty:
+        return candidates.copy()
+
+    d = daily.copy()
+    d["date"] = pd.to_datetime(d["date"], errors="raise")
+    rows = []
+
+    for _, c in candidates.iterrows():
+        start = pd.Timestamp(c["train_start"])
+        end = pd.Timestamp(c["train_end"])
+
+        events = build_events(
+            d[d["date"] <= end],
+            before=int(c["before"]),
+            after=int(c["after"]),
+            fall=float(c["fall"]),
+            rise=float(c["rise"]),
+            cooldown=int(c["cooldown"]),
+            cost=float(c["cost"]),
+            start=start,
+        )
+
+        if not events.empty:
+            events = events[
+                (events["date"] >= start)
+                & (events["date"] <= end)
+                & (events["outcome_date"] <= end)
+                & (events["exit_date"] <= end)
+                & events["trade_return"].notna()
+            ].copy()
+
+        r = evaluate(
+            events,
+            threshold=float(c["threshold"]),
+            lag=int(c["lag"]),
+            full=True,
+        )
+
+        row = c.to_dict()
+        row.update(r)
+        row["statistics_mode"] = "full"
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+def optimize_full_pipeline(daily, top_n=10, **kwargs):
+    if top_n < 1:
+        raise ValueError("top_n must be positive")
+
+    results = optimize(daily, **kwargs)
+
+    candidates = select_candidates(
+        results,
+        top_n=top_n,
+    )
+
+    full_candidates = validate_candidates_full(
+        daily,
+        candidates,
+    )
+
+    return results, full_candidates

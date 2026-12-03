@@ -1,0 +1,6 @@
+lag,threshold,total_events,samples,signals,baseline,success_rate,lift,mean_future_return,mean_trade_return,trade_win_rate,profit_factor,stock_count,trade_samples,sample_status,median_trade_return,mean_win,mean_loss,payoff_ratio,expectancy,return_std,best_return,worst_return,return_p05,return_p95,return_ci_low,return_ci_high,win_ci_low,win_ci_high,stock_ci_low,stock_ci_high,month_ci_low,month_ci_high,stock_id,name,sector
+5,60,27,26,0,0.38461538461538464,,,,,,,0,0,Insufficient,,,,,,,,,,,,,,,,,,,1519,1519,
+5,60,15,15,0,0.26666666666666666,,,,,,,0,0,Insufficient,,,,,,,,,,,,,,,,,,,2301,2301,
+5,60,18,17,1,0.17647058823529413,0.0,-0.17647058823529413,0.07807799867570009,0.1846524089725321,1.0,inf,1,1,Insufficient,0.1846524089725321,0.1846524089725321,,,0.1846524089725321,,0.1846524089725321,0.1846524089725321,0.1846524089725321,0.1846524089725321,,,0.20654329147389294,1.0,,,,,2308,2308,
+5,60,14,14,0,0.42857142857142855,,,,,,,0,0,Insufficient,,,,,,,,,,,,,,,,,,,2330,2330,
+5,60,24,22,0,0.4090909090909091,,,,,,,0,0,Insufficient,,,,,,,,,,,,,,,,,,,3665,3665,

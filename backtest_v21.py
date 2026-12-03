@@ -3,8 +3,9 @@
 
 import pandas as pd
 import numpy as np
+import statistics_v215 as stats
 
-VERSION = "2.1"
+VERSION = "2.1.5"
 
 DEFAULT_PARAMS = {
     "before": 20,
@@ -207,6 +208,7 @@ def evaluate(
     events,
     threshold=60,
     lag=5,
+    full=True,
 ):
 
     if not 0 <= lag <= 20:
@@ -232,6 +234,9 @@ def evaluate(
         "trade_samples": 0,
         "sample_status": "Insufficient",
     }
+
+    result.update(stats.return_statistics([]))
+    result.update(dict.fromkeys(["stock_ci_low","stock_ci_high","month_ci_low","month_ci_high"], np.nan))
 
     if events.empty:
         return result
@@ -276,58 +281,11 @@ def evaluate(
         signals["stock_id"].nunique()
     )
 
-    returns = (
-        signals["trade_return"].dropna()
-    )
-
-    result["trade_samples"] = len(returns)
-
-    if not returns.empty:
-
-        result["mean_trade_return"] = (
-            returns.mean()
-        )
-
-        result["trade_win_rate"] = (
-            (returns > 0).mean()
-        )
-
-        gains = returns[
-            returns > 0
-        ].sum()
-
-        losses = -returns[
-            returns < 0
-        ].sum()
-
-        if losses > 0:
-
-            result["profit_factor"] = (
-                gains / losses
-            )
-
-        elif gains > 0:
-
-            result["profit_factor"] = np.inf
-
-    if (
-        len(signals) >= 100
-        and result["stock_count"] >= 10
-    ):
-
-        result["sample_status"] = (
-            "Research Ready"
-        )
-
-    elif (
-        len(signals) >= 30
-        and result["stock_count"] >= 5
-    ):
-
-        result["sample_status"] = (
-            "Preliminary"
-        )
-
+    result.update(stats.return_statistics(signals["trade_return"], full=full))
+    if full:
+        result["stock_ci_low"], result["stock_ci_high"] = stats.cluster_bootstrap_mean(signals["trade_return"], signals["stock_id"])
+        result["month_ci_low"], result["month_ci_high"] = stats.cluster_bootstrap_mean(signals["trade_return"], pd.to_datetime(signals["date"]).dt.to_period("M"))
+    result["sample_status"] = stats.sample_quality(result["samples"], result["signals"], result["stock_count"], pd.to_datetime(signals["date"]).dt.to_period("M").nunique())
     return result
 
 

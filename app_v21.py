@@ -1065,3 +1065,59 @@ st.caption(
     "TMCFI 2.1 | Taiwan Multi-Factor "
     "Capital Flow Index | Research Edition"
 )
+
+
+# V215_DIAGNOSTICS_CENTER
+from diagnostics_v215 import (
+    make_full_diagnostics,
+    annual_gate,
+)
+
+with st.expander("V2.1.5 資料品質診斷中心"):
+    h215 = st.session_state.get("history")
+    d215 = st.session_state.get("daily")
+
+    if h215 is None or d215 is None:
+        st.info("請先下載資料並計算 CRI")
+    elif h215.empty or d215.empty:
+        st.warning("目前沒有有效資料")
+    else:
+        try:
+            a215 = make_full_diagnostics(
+                h215, d215
+            )
+
+            g215 = annual_gate(
+                d215,
+                years=[2024, 2025, 2026]
+            )
+
+            st.subheader("資料品質診斷")
+            st.dataframe(a215)
+
+            st.download_button(
+                "下載診斷報告 CSV",
+                a215.to_csv(index=False).encode("utf-8-sig"),
+                "diagnostics_v215.csv",
+                "text/csv",
+                key="download_diag_v215"
+            )
+
+            st.subheader("年度資料品質 Gate")
+            st.dataframe(g215)
+
+            st.download_button(
+                "下載年度 Gate CSV",
+                g215.to_csv(index=False).encode("utf-8-sig"),
+                "annual_gate_v215.csv",
+                "text/csv",
+                key="download_gate_v215"
+            )
+
+            st.caption(
+                "Gate 以現有資料列為基準，"
+                "尚未納入交易所交易日曆。"
+            )
+
+        except Exception as e:
+            st.error(f"診斷中心錯誤：{e}")

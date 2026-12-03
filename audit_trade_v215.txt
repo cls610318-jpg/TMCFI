@@ -1,0 +1,81 @@
+            or not np.isfinite(c).all()
+        ):
+            raise ValueError(
+                f"Invalid prices: {stock}"
+            )
+
+        past = c / c.shift(before) - 1
+
+        future = (
+            c.shift(-after) / c - 1
+        )
+
+        # Next session close entry proxy
+
+        entry = c.shift(-1)
+
+        exit_price = c.shift(
+            -(after + 1)
+        )
+
+        trade_return = (
+            exit_price / entry
+        ) * (1 - cost / 100) - 1
+
+        eligible = (
+            (past <= -fall / 100)
+            & (
+                g["date"]
+                >= pd.Timestamp(start)
+            )
+        )
+
+        selected = []
+        last = -1000000
+
+        gap = max(
+            cooldown,
+            after + 1,
+        )
+
+        for i in np.flatnonzero(
+            eligible.to_numpy()
+        ):
+
+            if i - last >= gap:
+
+                selected.append(i)
+                last = i
+
+        if not selected:
+            continue
+
+        e = g.iloc[selected].copy()
+
+        e["past_return"] = (
+            past.loc[selected]
+        )
+
+        e["future_return"] = (
+            future.loc[selected]
+        )
+
+        e["trade_return"] = (
+            trade_return.loc[selected]
+        )
+
+        e["entry_date"] = (
+            g["date"].shift(-1)
+            .loc[selected]
+        )
+
+        e["outcome_date"] = (
+            g["date"].shift(-after)
+            .loc[selected]
+        )
+
+        e["exit_date"] = (
+            g["date"].shift(-(after + 1))
+            .loc[selected]
+        )
+
