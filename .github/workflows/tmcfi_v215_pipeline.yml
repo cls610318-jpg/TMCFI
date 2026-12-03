@@ -1,0 +1,436 @@
+name: TMCFI V2.1.5 Pipeline
+
+on:
+  push:
+    branches:
+      - 'codespace-fuzzy-waddle-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Pipeline strict test
+        run: |
+          python - <<'PY'
+          import numpy as np
+          import pandas as pd
+          from unittest.mock import patch, Mock
+          import collector_v21 as c
+          import volume_repair_v215 as v
+          import factors_v21 as f
+          import cri_v21 as r
+          import diagnostics_v215 as d
+
+          dates = pd.bdate_range(
+              "2024-01-02", periods=180
+          )
+
+          rng = np.random.default_rng(215)
+
+          prices = 100 + np.arange(180) * 0.1
+
+          volumes = rng.integers(
+              1000000, 3000000, 180
+          )
+
+          foreign = rng.integers(
+              -100000, 100000, 180
+          )
+
+          trust = rng.integers(
+              -50000, 50000, 180
+          )
+
+          dealer = rng.integers(
+              -20000, 20000, 180
+          )
+
+          margin = rng.integers(
+              50000, 100000, 180
+          )
+
+          short = rng.integers(
+              10000, 30000, 180
+          )
+
+          price_rows = []
+          institutional_rows = []
+          margin_rows = []
+          official = {}
+
+          for i, date in enumerate(dates):
+              day = date.strftime("%Y-%m-%d")
+
+              official[day] = int(volumes[i])
+
+              price_rows.append({
+                  "date": day,
+                  "close": float(prices[i]),
+                  "Trading_Volume": (
+                      1 if i == 10
+                      else int(volumes[i])
+                  )
+              })
+
+              for name, net in [
+                  ("Foreign_Investor", foreign[i]),
+                  ("Investment_Trust", trust[i]),
+                  ("Dealer_self", dealer[i])
+              ]:
+                  institutional_rows.append({
+                      "date": day,
+                      "name": name,
+                      "buy": int(max(net, 0)),
+                      "sell": int(max(-net, 0))
+                  })
+
+              margin_rows.append({
+                  "date": day,
+                  "MarginPurchaseTodayBalance":
+                      int(margin[i]),
+                  "ShortSaleTodayBalance":
+                      int(short[i])
+              })
+
+          datasets = {
+              "TaiwanStockPriceAdj": price_rows,
+              "TaiwanStockInstitutionalInvestorsBuySell":
+                  institutional_rows,
+              "TaiwanStockMarginPurchaseShortSale":
+                  margin_rows
+          }
+
+          def fake_get(url, params=None, **kwargs):
+              response = Mock()
+              response.status_code = 200
+              response.json.return_value = {
+                  "status": 200,
+                  "data": datasets[params["dataset"]]
+              }
+              return response
+
+          with patch.object(
+              c.requests, "get",
+              side_effect=fake_get
+          ), patch.object(
+              v, "fetch_official_volume",
+              return_value=official
+          ), patch.object(
+              v.time, "sleep"
+          ), patch.object(
+              c.yf, "Ticker",
+              side_effect=AssertionError(
+                  "Unexpected Yahoo fallback"
+              )
+          ):
+              history, warnings = c.fetch_stock(
+                  {
+                      "stock_id": "2330",
+                      "name": "TEST",
+                      "sector": "TEST"
+                  },
+                  start="2024-01-01"
+              )
+
+          assert len(history) == 180
+          assert history["date"].is_unique
+
+          assert history["stock_id"].eq(
+              "2330"
+          ).all()
+
+          assert history["price_source"].eq(
+              "FinMind"
+          ).all()
+
+          np.testing.assert_allclose(
+              history["adj_close"], prices
+          )
+
+          print("COLLECTOR DATA PASS")
+
+          np.testing.assert_allclose(
+              history["volume"], volumes
+          )
+
+          assert history.iloc[10][
+              "volume_original"
+          ] == 1
+
+          print("COLLECTOR VOLUME REPAIR PASS")
+
+          for column, expected in [
+              ("foreign_net", foreign),
+              ("trust_net", trust),
+              ("dealer_net", dealer),
+              ("margin_balance", margin),
+              ("short_balance", short)
+          ]:
+              np.testing.assert_allclose(
+                  history[column], expected
+              )
+
+          print("COLLECTOR FACTOR MERGE PASS")
+
+          original = history.copy(deep=True)
+
+          raw, normalized, quality = (
+              f.calculate_all(history)
+          )
+
+          assert len(raw) == 180
+          assert len(normalized) == 180
+          assert quality.iloc[0]["status"] == "OK"
+
+          pd.testing.assert_frame_equal(
+              history, original
+          )
+
+          expected_ratio = (
+              volumes[10] /
+              volumes[5:10].mean() - 1
+          )
+
+          assert np.isclose(
+              raw.iloc[10]["volume_ratio_5"],
+              expected_ratio
+          )
+
+          print("FACTOR CALCULATION PASS")
+
+          series = pd.Series(
+              np.arange(100, dtype=float)
+          )
+
+          z = f.rolling_zscore(series)
+
+          assert z.iloc[:40].isna().all()
+
+          past = series.iloc[20:80]
+
+          expected_z = (
+              series.iloc[80] - past.mean()
+          ) / past.std()
+
+          assert np.isclose(
+              z.iloc[80],
+              np.clip(expected_z, -3, 3)
+          )
+
+          print("ZSCORE WARMUP PASS")
+
+          daily = r.calculate_cri(normalized)
+
+          assert len(daily) == 180
+
+          valid = daily["cri"].dropna()
+
+          assert not valid.empty
+          assert valid.between(0, 100).all()
+
+          assert daily.loc[
+              daily["cri"].notna(),
+              "cri_coverage"
+          ].ge(0.70).all()
+
+          assert daily.iloc[-1]["cri_20ma"] == (
+              daily["cri_20ma"].iloc[-1]
+          )
+
+          print("CRI CALCULATION PASS")
+
+          neutral = pd.DataFrame({
+              "date": [dates[0]],
+              "stock_id": ["TEST"],
+              "adj_close": [100.0]
+          })
+
+          for columns in r.FACTOR_GROUPS.values():
+              for column in columns:
+                  neutral[column] = 0.0
+
+          result = r.calculate_cri(neutral)
+
+          assert result.iloc[0]["cri"] == 50
+
+          assert np.isclose(
+              result.iloc[0]["cri_coverage"], 1
+          )
+
+          bullish = neutral.copy()
+
+          for group, columns in r.FACTOR_GROUPS.items():
+              for column in columns:
+                  bullish[column] = (
+                      3 * r.DEFAULT_DIRECTIONS[group]
+                  )
+
+          assert r.calculate_cri(
+              bullish
+          ).iloc[0]["cri"] == 100
+
+          bearish = neutral.copy()
+
+          for group, columns in r.FACTOR_GROUPS.items():
+              for column in columns:
+                  bearish[column] = (
+                      -3 * r.DEFAULT_DIRECTIONS[group]
+                  )
+
+          assert r.calculate_cri(
+              bearish
+          ).iloc[0]["cri"] == 0
+
+          print("CRI WEIGHT AND DIRECTION PASS")
+
+          incomplete = neutral.copy()
+
+          for group in [
+              "foreign", "trust"
+          ]:
+              for column in r.FACTOR_GROUPS[group]:
+                  incomplete[column] = np.nan
+
+          result = r.calculate_cri(incomplete)
+
+          assert np.isclose(
+              result.iloc[0]["cri_coverage"],
+              0.50
+          )
+
+          assert pd.isna(
+              result.iloc[0]["cri"]
+          )
+
+          print("CRI COVERAGE GATE PASS")
+
+          prefix = history.iloc[:120].copy()
+
+          _, norm_prefix, _ = (
+              f.calculate_all(prefix)
+          )
+
+          daily_prefix = r.calculate_cri(
+              norm_prefix
+          )
+
+          pd.testing.assert_frame_equal(
+              daily.iloc[:120].reset_index(drop=True),
+              daily_prefix.reset_index(drop=True)
+          )
+
+          print("NO FUTURE DATA LEAKAGE PASS")
+
+          second = history.copy()
+          second["stock_id"] = "TEST2"
+          second["adj_close"] *= 2
+
+          combined = pd.concat(
+              [history, second],
+              ignore_index=True
+          )
+
+          _, norm_multi, quality_multi = (
+              f.calculate_all(combined)
+          )
+
+          multi = r.calculate_cri(norm_multi)
+
+          assert len(multi) == 360
+          assert len(quality_multi) == 2
+
+          for stock in ["2330", "TEST2"]:
+              part = multi[
+                  multi["stock_id"] == stock
+              ]
+
+              np.testing.assert_allclose(
+                  part["cri"],
+                  daily["cri"],
+                  equal_nan=True
+              )
+
+              assert pd.isna(
+                  part.iloc[0]["cri_5ma"]
+              )
+
+          print("MULTI STOCK ISOLATION PASS")
+
+          merged = d.merge_diagnostic_data(
+              history, daily
+          )
+
+          assert len(merged) == 180
+
+          report = d.make_full_diagnostics(
+              history, daily
+          )
+
+          assert report.iloc[0]["status"] == (
+              "BASIC_CHECK_OK"
+          )
+
+          for column in d.FACTOR_COLUMNS:
+              assert report.iloc[0][
+                  column + "_coverage"
+              ] == 100
+
+          print("DIAGNOSTICS MERGE PASS")
+
+          stale = merged.copy()
+
+          stale.loc[
+              stale.index[-3:], "cri"
+          ] = np.nan
+
+          report = d.make_diagnostics(stale)
+
+          assert report.iloc[0]["status"] == (
+              "STALE_CRI"
+          )
+
+          assert report.iloc[0][
+              "delay_trading_rows"
+          ] == 3
+
+          print("STALE DATA DETECTION PASS")
+
+          gate = d.annual_gate(
+              merged,
+              years=(2024, 2025),
+              min_rows=60,
+              min_price=95,
+              min_cri=50
+          )
+
+          passed = gate[
+              gate["year"] == 2024
+          ].iloc[0]
+
+          failed = gate[
+              gate["year"] == 2025
+          ].iloc[0]
+
+          assert bool(passed["gate_pass"])
+          assert not bool(failed["gate_pass"])
+
+          print("ANNUAL QUALITY GATE PASS")
+          print("TMCFI PIPELINE STRICT TEST PASS")
+          PY
