@@ -1,0 +1,55 @@
+name: TMCFI V2.1.5 Test
+
+on:
+  push:
+    branches:
+      - 'codespace-fuzzy-waddle-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  basic-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check
+        run: |
+          python -m py_compile app_v21.py
+          python -m py_compile collector_v21.py
+          python -m py_compile factors_v21.py
+          python -m py_compile cri_v21.py
+          python -m py_compile backtest_v21.py
+          python -m py_compile optimizer_v21.py
+          python -m py_compile validation_v21.py
+          python -m py_compile statistics_v215.py
+          python -m py_compile diagnostics_v215.py
+          python -m py_compile volume_quality_v215.py
+          python -m py_compile volume_repair_v215.py
+          echo "SYNTAX PASS"
+
+      - name: Module import test
+        run: |
+          python -c "import backtest_v21; import optimizer_v21; import statistics_v215; print('IMPORT PASS')"
+
+      - name: Function interface test
+        run: |
+          python -c "import inspect; import backtest_v21 as b; print(inspect.signature(b.evaluate)); assert callable(b.evaluate)"
+
+      - name: Test completed
+        run: echo "TMCFI BASIC TEST PASS"
