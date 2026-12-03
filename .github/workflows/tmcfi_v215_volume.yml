@@ -53,7 +53,6 @@ jobs:
               )
 
           assert result["2024-01-02"] == 1234567
-
           print("TWSE UNIT PASS")
 
           response.json.return_value = {
@@ -75,7 +74,6 @@ jobs:
               )
 
           assert result["2024-01-02"] == 1234567
-
           print("TPEX UNIT PASS")
 
           with patch.object(
@@ -112,6 +110,8 @@ jobs:
               "price_source": "Yahoo Finance"
           })
 
+          original = daily.copy(deep=True)
+
           official = {
               "2024-01-02": 1000,
               "2024-01-03": 2000,
@@ -136,6 +136,10 @@ jobs:
                   repaired, "2330", []
               )
 
+              third = r.repair_volume(
+                  repeated, "2330", []
+              )
+
           assert repaired["volume"].tolist() == [
               1000, 2000, 3000, 4000, 5000
           ]
@@ -152,14 +156,16 @@ jobs:
 
           print("SOURCE TRACKING PASS")
 
-          assert repaired["volume_original"].equals(
-              daily["volume"]
+          pd.testing.assert_frame_equal(
+              daily, original
           )
 
-          assert daily.iloc[1]["volume"] == 2
+          assert repaired["volume_original"].equals(
+              original["volume"]
+          )
 
           assert repaired["adj_close"].equals(
-              daily["adj_close"]
+              original["adj_close"]
           )
 
           print("ORIGINAL DATA PROTECTION PASS")
@@ -168,15 +174,27 @@ jobs:
               repaired["volume"]
           )
 
+          assert third["volume"].equals(
+              repaired["volume"]
+          )
+
           print("REPEATED VOLUME REPAIR PASS")
 
-          if not repeated["volume_original"].equals(
-              repaired["volume_original"]
-          ):
-              print(
-                  "::warning::Original volume "
-                  "provenance overwritten"
-              )
+          assert repeated["volume_original"].equals(
+              original["volume"]
+          ), "Original volume overwritten"
+
+          assert third["volume_original"].equals(
+              original["volume"]
+          ), "Original volume overwritten"
+
+          assert third.iloc[1]["volume_original"] == 2
+
+          assert pd.isna(
+              third.iloc[2]["volume_original"]
+          )
+
+          print("ORIGINAL VOLUME PROVENANCE PASS")
 
           otc = daily.iloc[:1].copy()
           otc["volume"] = 1234567
@@ -193,6 +211,7 @@ jobs:
               )
 
           assert verified.iloc[0]["volume"] == 1234567
+
           assert verified.iloc[0]["volume_source"] == (
               "FINMIND_VERIFIED"
           )
@@ -208,7 +227,11 @@ jobs:
               )
 
           assert fallback["volume"].equals(
-              daily["volume"]
+              original["volume"]
+          )
+
+          assert fallback["volume_original"].equals(
+              original["volume"]
           )
 
           print("API FAILURE PROTECTION PASS")
@@ -216,5 +239,5 @@ jobs:
           assert callable(c.fetch_stock)
 
           print("COLLECTOR IMPORT PASS")
-          print("TMCFI VOLUME TEST PASS")
+          print("TMCFI VOLUME STRICT TEST PASS")
           PY
