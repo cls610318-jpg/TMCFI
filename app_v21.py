@@ -1364,7 +1364,7 @@ with tabs[2]:
             subset=["cri"]
         )
 
-        c1, c2, c3 = st.columns(3)
+        c1, c2, c3, c4 = st.columns(4)
 
         if valid.empty:
 
@@ -1412,6 +1412,33 @@ with tabs[2]:
             "最新股價日期：",
             str(g["date"].max())[:10],
         )
+
+        latest_date = str(g["date"].iloc[-1])[:10]
+        if "cri_20ma" not in g:
+            c4.metric("CRI 20 日均線", "尚未計算")
+            c4.caption("請重新計算多因子及 CRI")
+        else:
+            ma20 = g["cri_20ma"]
+            latest_ma20 = ma20.iloc[-1]
+            if pd.notna(latest_ma20):
+                previous_ma20 = ma20.iloc[-2] if len(ma20) > 1 else np.nan
+                c4.metric(
+                    "CRI 20 日均線",
+                    f"{latest_ma20:.2f}",
+                    delta=(
+                        f"{latest_ma20 - previous_ma20:+.2f}"
+                        if pd.notna(previous_ma20)
+                        else None
+                    ),
+                )
+                c4.caption(f"{latest_date} 收盤資料")
+            else:
+                valid_days = int(g["cri"].tail(20).notna().sum())
+                c4.metric("CRI 20 日均線", "資料不足")
+                c4.caption(
+                    f"{latest_date}：最近 20 個交易日有 "
+                    f"{valid_days}/20 筆有效 CRI"
+                )
 
         st.subheader("股價走勢")
 
