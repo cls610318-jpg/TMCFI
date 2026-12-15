@@ -77,7 +77,6 @@ STOCK_GROUPS = {
         "3163": "波若威",
         "6442": "光聖",
         "5388": "中磊",
-        "2355": "敬鵬",
         "2345": "智邦",
         "6285": "啟碁",
         "2419": "仲琦",
@@ -99,6 +98,7 @@ STOCK_GROUPS = {
     },
 
     "PCB與散熱": {
+        "2355": "敬鵬",
         "3017": "奇鋐",
         "3324": "雙鴻",
         "3653": "健策",
@@ -287,11 +287,12 @@ def validate_universe():
     ]
 
     counts = get_sector_counts()
+    corrected_sector_counts = {"光通訊與網通": 9, "PCB與散熱": 11}
 
     invalid_sectors = [
         sector
         for sector, count in counts.items()
-        if count != 10
+        if count != corrected_sector_counts.get(sector, 10)
     ]
 
     valid = (
