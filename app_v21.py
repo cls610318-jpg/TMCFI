@@ -1549,6 +1549,19 @@ with tabs[2]:
             == code
         ].sort_values("date")
 
+        daily_by_date = g.set_index(pd.to_datetime(g["date"]).dt.date)
+        selected_day = st.selectbox(
+            "查詢交易日", daily_by_date.index[::-1].tolist(),
+            format_func=lambda day: day.isoformat(), key=f"cri_day_{code}",
+        )
+        day_row = daily_by_date.loc[selected_day]
+        readings = []
+        for label, field in (("CRI", "cri"), ("5 日均線", "cri_5ma"), ("20 日均線", "cri_20ma")):
+            value = day_row.get(field)
+            display = f"{value:.2f}" if pd.notna(value) else "資料不足"
+            readings.append(f"**{label}**　{display}")
+        st.markdown("  \n".join(readings))
+
         if st.checkbox("查看反轉圖", key="show_reversal_chart"):
             st.subheader(f"{code} {stocks.get(code, '')} · CRI 與股價反轉圖")
             reversal_events, _, _, _ = run_backtest(
