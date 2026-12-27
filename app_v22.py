@@ -8,20 +8,65 @@ from twse_v22 import fetch_fmtqik
 from requests import RequestException
 
 
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+import requests
+from cri_v21 import DEFAULT_WEIGHTS, DEFAULT_DIRECTIONS, calculate_cri
+from factors_v21 import calculate_all
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def month_rows(month):
+    response = requests.get('https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK',
+                            params={'date': month, 'response': 'json'}, timeout=(5, 15))
+    response.raise_for_status()
+    payload = response.json()
+    fields = payload.get('fields', [])
+    rows = []
+    for row in payload.get('data', []):
+        record = dict(zip(fields, row))
+        y, m, d = map(int, record['日期'].split('/'))
+        session = pd.Timestamp(year=y + 1911, month=m, day=d)
+        if session.strftime('%Y%m') != month[:6]:
+            raise ValueError('證交所回傳月份不符')
+        rows.append({'date': session, 'index_close': str(record['發行量加權股價指數']).replace(',', ''),
+                     'market_volume': str(record['成交股數']).replace(',', '')})
+    if not rows:
+        raise ValueError(f'{month[:6]} 無月資料')
+    return pd.DataFrame(rows)
+
+
+def fetch_period(start, end):
+    months = pd.period_range(pd.Timestamp(start) - pd.DateOffset(months=2), end, freq='M')
+    return pd.concat([month_rows(m.strftime('%Y%m01')) for m in months], ignore_index=True)
+
 st.set_page_config(page_title="TMCFI V2.2 市場資金動能研究", layout="wide")
 st.title("TMCFI V2.2 市場資金動能研究")
 st.caption("開發預覽")
+today = datetime.now(ZoneInfo('Asia/Taipei')).date()
+start_day = st.date_input('研究開始日期', today.replace(day=1), max_value=today)
+end_day = st.date_input('研究結束日期', today, max_value=today)
+if start_day > end_day:
+    st.warning('開始日期須早於或等於結束日期')
+    st.stop()
+first, last_day = pd.Timestamp(start_day), pd.Timestamp(end_day)
 market_tab, sector_tab, reversal_tab = st.tabs(["加權指數與均量", "產業資金輪動", "CRI 與股價反轉圖"])
 daily = None
 
 with market_tab:
     market_file = st.file_uploader("上傳大盤 CSV", type=["csv"], key="market")
     st.caption("指定 date、index_close、market_volume，成交量單位為股。")
-    official = st.session_state.get("official_market")
+    official = st.session_state.get(("official_market", start_day, end_day))
     if st.button("更新證交所大盤資料"):
         try:
-            refreshed = fetch_fmtqik()
-        except (ValueError, RequestException):
+            try:
+                refreshed = fetch_period(start_day, end_day)
+            except (ValueError, KeyError, RequestException):
+                if end_day.strftime('%Y%m') != today.strftime('%Y%m'):
+                    raise
+                refreshed = fetch_fmtqik()
+                st.warning('跨月資料暫未取得，使用證交所近期資料；請核對實際範圍與暖機筆數。')
+        except (ValueError, KeyError, RequestException):
             st.warning("證交所更新未完成。可使用先前成功的資料或上傳 CSV。")
         else:
             if official is not None and refreshed["date"].max() < official["date"].max():
@@ -29,7 +74,7 @@ with market_tab:
                 st.warning(f"證交所回傳的資料較舊，保留先前成功更新的 {latest:%Y-%m-%d} 資料。")
             else:
                 official = refreshed
-                st.session_state["official_market"] = refreshed
+                st.session_state[("official_market", start_day, end_day)] = refreshed
     if market_file is not None or official is not None:
         try:
             uploaded = pd.read_csv(market_file) if market_file is not None else None
@@ -43,13 +88,17 @@ with market_tab:
                     data = pd.concat([base.loc[~base["date"].between(start, end)], official])
             else:
                 data = uploaded if uploaded is not None else official
-            market = market_context(data)
-        except ValueError as error:
+            full = market_context(data)
+            market = full[full.date.between(first, last_day)]
+        except (ValueError, KeyError) as error:
             st.error(str(error))
         else:
             if market.empty:
-                st.info("大盤 CSV 沒有交易資料。")
+                st.info("所選期間無大盤交易資料，請更新或補足 CSV。")
             else:
+                st.caption(f"實際 {market.date.min():%Y-%m-%d} ～ {market.date.max():%Y-%m-%d}，{len(market)} 筆；期初前有 {int((full.date < first).sum())} 筆交易日暖機。")
+                if market.index_20ma.isna().any():
+                    st.warning('部分日期不足 20 筆，該日 20 日均線留空。')
                 last = market.iloc[-1]
                 st.write(f"{last['date']:%Y-%m-%d} 收盤　市場狀態 {last['market_regime']}")
                 chart = market.set_index("date")
@@ -60,11 +109,32 @@ with market_tab:
 
 with sector_tab:
     cri_file = st.file_uploader("上傳 cri_daily_v21.csv", type=["csv"], key="cri")
-    if cri_file is not None:
+    raw_file = st.file_uploader('用歷史資料重算權重（history_v21.csv）', type=['csv'], key='raw_history')
+    labels = dict(foreign='外資', trust='投信', dealer='自營商', volume='成交量', margin='融資', short='融券')
+    with st.expander('六因子權重', expanded=True):
+        weights = {k: st.slider(labels[k], 0, 100, int(v), 5, key='w_'+k) for k, v in DEFAULT_WEIGHTS.items()}
+        st.caption(f'合計 {sum(weights.values())}% · 最低有效權重覆蓋 70%')
+    if raw_file is not None or cri_file is not None:
         try:
-            daily = pd.read_csv(cri_file, dtype={"stock_id": str}, parse_dates=["date"])
-            sectors = sector_rotation(daily)
-        except ValueError as error:
+            if raw_file is not None:
+                if sum(weights.values()) != 100:
+                    raise ValueError('請將六因子權重合計調為 100%')
+                history = pd.read_csv(raw_file, dtype={'stock_id': str}, parse_dates=['date'])
+                history = history[history.date <= last_day]
+                _, norm, _ = calculate_all(history)
+                source = calculate_cri(norm, weights=weights, directions=DEFAULT_DIRECTIONS, min_coverage=.70)
+                st.caption('已依目前權重重算所匯入股票的 CRI。')
+            else:
+                source = pd.read_csv(cri_file, dtype={'stock_id': str}, parse_dates=['date'])
+                st.info('正在檢視已計算的 CRI。請匯入 history_v21.csv 以套用上方權重。')
+            sectors = sector_rotation(source)
+            sectors = sectors[sectors.date.between(first, last_day)]
+            daily = source[source.date.between(first, last_day)]
+            if not daily.empty:
+                st.caption(f'匯入樣本 {daily.stock_id.nunique()} 檔：{", ".join(sorted(daily.stock_id.unique()))}；實際 {daily.date.min():%Y-%m-%d} ～ {daily.date.max():%Y-%m-%d}')
+                coverage = daily.groupby('date').cri.agg(['mean','count'])
+                st.line_chart(coverage['mean'].rename('樣本等權 CRI'))
+        except (ValueError, KeyError) as error:
             st.error(str(error))
         else:
             if sectors.empty:
@@ -79,7 +149,7 @@ with sector_tab:
                                    "sector_rotation_v22.csv", "text/csv")
 
 with reversal_tab:
-    if daily is None:
+    if daily is None or daily.empty:
         st.info("請先在產業資金輪動頁籤上傳日線 CSV。")
     else:
         settings = {key: DEFAULT_PARAMS[key] for key in ("before", "after", "fall", "rise", "cooldown", "cost")}
