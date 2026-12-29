@@ -101,6 +101,29 @@ SLATE = "#566779"
 GREEN = "#137f6e"
 
 
+def cri_crossovers(daily):
+    spread = daily.get("cri_5ma", pd.Series(index=daily.index, dtype=float)) - daily.get(
+        "cri_20ma", pd.Series(index=daily.index, dtype=float))
+    previous = spread.shift()
+    signal = pd.Series(None, index=daily.index, dtype="object")
+    signal.loc[spread.gt(0) & previous.le(0)] = "向上交叉"
+    signal.loc[spread.lt(0) & previous.ge(0)] = "向下交叉"
+    return signal.where(daily["cri"].notna())
+
+
+def crossover_marks(frame, x):
+    points = frame.dropna(subset=["交叉"])
+    return alt.Chart(points).mark_point(filled=True, size=100).encode(
+        x=x, y="cri:Q",
+        shape=alt.Shape("交叉:N", scale=alt.Scale(domain=["向上交叉", "向下交叉"],
+                                                 range=["triangle-up", "triangle-down"])),
+        color=alt.Color("交叉:N", scale=alt.Scale(domain=["向上交叉", "向下交叉"],
+                                                 range=["#a83230", "#086739"]), legend=None),
+        tooltip=[alt.Tooltip("date:T", title="日期", format="%Y-%m-%d"), "交叉:N",
+                 alt.Tooltip("cri:Q", title="當日 CRI", format=".2f")],
+    )
+
+
 def event_window(daily, event, *, before, after, lag):
     event_date = pd.Timestamp(event["date"])
     study = daily.loc[daily["stock_id"].astype(str).eq(str(event["stock_id"]))].copy()
@@ -113,6 +136,7 @@ def event_window(daily, event, *, before, after, lag):
     initial_price = float(study.loc[center, "adj_close"])
     start, stop = max(0, center - max(before, lag)), min(len(study), center + after + 1)
     window = study.iloc[start:stop][["date", "adj_close", "cri"]].copy()
+    window["交叉"] = cri_crossovers(study).loc[window.index]
     window["price_return"] = window["adj_close"] / initial_price - 1
     for column in ("cri_5ma", "cri_20ma"):
         if column in study:
@@ -203,10 +227,7 @@ def reversal_figure(window, event, *, lag, threshold, rise):
     if pd.notna(observed) and pd.notna(cri_sample):
         cri_marks.append(alt.Chart(pd.DataFrame([{"date": observed, "value": cri_sample}]))
                          .mark_point(color=BLUE, filled=True, size=66).encode(x=x, y="value:Q"))
-    if cross is not None:
-        crossover = window.loc[[cross]].assign(marker="事件前最近一次 5MA 上穿 20MA")
-        cri_marks.append(alt.Chart(crossover).mark_point(filled=True, shape="triangle-up", size=100, color=GREEN)
-                         .encode(x=x, y="cri_5ma:Q", tooltip=["marker:N", "date:T"]))
+    cri_marks.append(crossover_marks(window, x))
     price_marks = [price]
     if pd.notna(outcome):
         price_marks.append(alt.Chart(window.loc[window["date"].eq(outcome)])
@@ -1673,9 +1694,14 @@ with tabs[2]:
             if c in g.columns
         ]
 
-        st.line_chart(
-            g.set_index("date")[cols]
-        )
+        chart_data = g.sort_values("date").copy()
+        chart_data["交叉"] = cri_crossovers(chart_data)
+        x = alt.X("date:T", title="日期")
+        curves = alt.Chart(chart_data).transform_fold(cols, as_=["指標", "數值"]).mark_line().encode(
+            x=x, y=alt.Y("數值:Q", title="CRI"), color="指標:N")
+        st.altair_chart(alt.layer(curves, crossover_marks(chart_data, x)).resolve_scale(color="independent"),
+                        use_container_width=True)
+        st.caption("紅 ▲ 5 日線上穿 20 日線；綠 ▼ 下穿。標記位於當日 CRI，代表候選訊號。")
 
         if not weekly.empty:
 
