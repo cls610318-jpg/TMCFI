@@ -161,3 +161,48 @@ with reversal_tab:
             )
         except (KeyError, ValueError) as error:
             st.error(f"反轉圖無法使用此份日線資料。{error}")
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def sox_returns(session):
+    cutoff = pd.Timestamp(session, tz='America/New_York')
+    response = requests.get(
+        'https://query1.finance.yahoo.com/v8/finance/chart/%5ESOX',
+        params={'period1': int((cutoff - pd.Timedelta(days=35)).timestamp()),
+                'period2': int(cutoff.timestamp()), 'interval': '1d'},
+        headers={'User-Agent': 'Mozilla/5.0'}, timeout=(3, 6))
+    response.raise_for_status()
+    chart = response.json()['chart']['result'][0]
+    dates = pd.to_datetime(chart['timestamp'], unit='s', utc=True).tz_convert('America/New_York').normalize()
+    prices = pd.Series(chart['indicators']['quote'][0]['close'], index=dates).sort_index()
+    window = prices.loc[prices.index < cutoff].tail(11)
+    if (len(window) != 11 or window.index.has_duplicates or window.isna().any()
+            or (window <= 0).any() or (cutoff.date() - window.index[-1].date()).days > 4):
+        raise ValueError('行情不足')
+    return window.index[-1].date(), window.iloc[-1] / window.iloc[-4] - 1, window.iloc[-1] / window.iloc[0] - 1
+
+
+def show_sox_comparison(session, direction):
+    try:
+        last_us, short, long = sox_returns(session)
+    except (RequestException, ValueError, KeyError, IndexError, TypeError):
+        st.caption('費半資料暫缺（Yahoo），台股訊號仍可檢視。')
+        return
+    matching = sum(int(value * direction > 0) for value in (short, long))
+    label = ['兩段皆未同向', '僅一段同向', '兩段皆同向'][matching]
+    st.caption(f'費半（Yahoo，美股 {last_us} 收盤）近 3 日 {short:+.2%}，近 10 日 {long:+.2%}；與台股訊號{label}。')
+
+
+with market_tab:
+    if 'market' in locals() and not market.empty:
+        closes = full.sort_values('date').set_index('date')['index_close']
+        average = closes.rolling(20).mean()
+        above = closes >= average
+        crossed = above.ne(above.shift()) & average.shift().notna()
+        signals = above[crossed & above.index.isin(market.date)].sort_index(ascending=False)
+        if not signals.empty:
+            selected_day = st.selectbox('大盤穿越 20 日均線：選擇反轉候選查看費半',
+                [None, *signals.index], format_func=lambda day: '選擇事件' if day is None else
+                f'{day:%Y-%m-%d}　{"向上" if signals.loc[day] else "向下"}')
+            if selected_day is not None:
+                show_sox_comparison(selected_day.date(), 1 if signals.loc[selected_day] else -1)
